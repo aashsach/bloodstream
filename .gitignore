@@ -22,3 +22,7 @@
 .env
 .env.*
 !.env.example
+
+# Rust benchmark reference and build output
+/flowcat/
+/benchmarks/flowcat/target/

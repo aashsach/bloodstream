@@ -118,7 +118,9 @@ For a synthesized reply, switch to `./bloodstream stream-mock` or `./bloodstream
 
 ## Benchmarks
 
-The [comparison with Pipecat](docs/benchmarks.md) covers **300 timed mock turns** and three matching wire traces. In a warmed single-session run on an Apple M5 Max, median time from `turn_end` to the first audio chunk was **0.153 ms** for Bloodstream and **0.670 ms** for Pipecat. These are local mock pipeline timings. They exclude model inference, microphone capture and internet latency.
+[**Bloodstream vs Flowcat vs Pipecat**](docs/flowcat.md) compares 450 mock turns on the same host. With four concurrent sessions, median first audio took 0.370 ms in Bloodstream, 0.379 ms in Flowcat and 1.514 ms in Pipecat. The two native engines traded places across trials. The report maps their frame, processor and transport APIs and explains the Rust protocol adapter.
+
+The earlier [comparison with Pipecat](docs/benchmarks.md) covers **300 timed mock turns** and three matching wire traces. In a warmed single-session run on an Apple M5 Max, median time from `turn_end` to the first audio chunk was **0.153 ms** for Bloodstream and **0.670 ms** for Pipecat. These are local mock pipeline timings. They exclude model inference, microphone capture and internet latency.
 
 [![First audio latency for one and four concurrent mock sessions](benchmarks/latency.svg)](docs/benchmarks.md)
 

@@ -18,7 +18,6 @@ import psutil
 from websockets.asyncio.client import connect
 
 HERE = Path(__file__).resolve().parent
-ENGINES = ("bloodstream", "pipecat")
 # Two distinguishable 40 ms blocks. Feed each mock in 20 ms packets.
 PCM = struct.pack("<1280h", *(i * 37 % 30001 - 15000 for i in range(1280)))
 PACKETS = tuple(PCM[i : i + 640] for i in range(0, len(PCM), 640))
@@ -29,7 +28,7 @@ EXPECTED = (bytes(1920), bytes(1920), "turn_done")
 async def server(engine, binary, mode):
     command = (
         [str(binary), mode]
-        if engine == "bloodstream"
+        if engine in ("bloodstream", "flowcat")
         else [sys.executable, "-B", str(HERE / "pipecat_reference.py"), mode]
     )
     # Only local mocks. Neither server needs the caller's provider credentials.
@@ -151,6 +150,7 @@ def summarize(samples):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=HERE.parent / "bloodstream")
+    parser.add_argument("--flowcat", type=Path, help="Also test this Rust flowcat-reference executable")
     parser.add_argument("--turns", type=int, default=10)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--sessions", type=int, nargs="+", default=[1, 4])
@@ -161,9 +161,14 @@ async def main():
         parser.error("all counts must be positive")
     binary = args.binary.resolve(strict=True)
     actual = await differential("bloodstream", binary)
-    reference = await differential("pipecat", binary)
-    if actual != reference:
-        raise AssertionError("native and Pipecat traces differ")
+    binaries = {"bloodstream": binary, "pipecat": None}
+    if args.flowcat:
+        binaries["flowcat"] = args.flowcat.resolve(strict=True)
+    engines = tuple(binaries)
+    for engine in engines[1:]:
+        reference = await differential(engine, binaries[engine])
+        if actual != reference:
+            raise AssertionError(f"Bloodstream and {engine} traces differ")
     report = {
         "platform": platform.platform(),
         "python": platform.python_version(),
@@ -171,12 +176,14 @@ async def main():
         "traces": {k: describe(v) for k, v in actual.items()},
         "samples": [],
     }
-    print("Differential passed:", report["traces"], flush=True)
+    print("Differential passed for", ", ".join(engines), report["traces"], flush=True)
     if not args.check_only:
         for count in args.sessions:
             for i in range(args.trials):
-                for engine in ENGINES if i % 2 == 0 else ENGINES[::-1]:
-                    sample = await trial(engine, binary, count, args.turns)
+                # Rotate first position to distribute startup and background load.
+                offset = i % len(engines)
+                for engine in engines[offset:] + engines[:offset]:
+                    sample = await trial(engine, binaries[engine], count, args.turns)
                     report["samples"].append(sample)
                     print(f"{engine} {count} session(s), trial {i + 1} passed", flush=True)
         report["summary"] = list(summarize(report["samples"]))

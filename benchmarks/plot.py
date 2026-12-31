@@ -25,8 +25,8 @@ def render(report):
         yield f'<text x="{x}" y="{height - 22}" text-anchor="middle">{i * step:g} ms</text>'
     for i, group in enumerate(summary):
         engine, count = group["engine"], group["sessions"]
-        label = "Bloodstream" if engine == "bloodstream" else "Pipecat"
-        color = "#ff5647" if engine == "bloodstream" else "#a7d7ff"
+        label = engine.capitalize()
+        color = {"bloodstream": "#ff5647", "pipecat": "#a7d7ff", "flowcat": "#ffbf69"}[engine]
         y = 109 + 78 * i
         yield f'<text x="36" y="{y - 3}" font-weight="bold" fill="{color}">{label}</text>'
         yield f'<text x="36" y="{y + 21}" fill="#ccc4c6">{count} session{"s" if count > 1 else ""}</text>'
