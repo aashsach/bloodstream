@@ -14,9 +14,9 @@ Speak, pause for a reply, then interrupt it mid-sentence. Bloodstream handles tu
 
 ## Quick start
 
-[Download the release](https://github.com/aashsach/bloodstream/releases/latest) for Apple silicon or Linux x86-64/ARM64. [Verify the checksum](docs/deploy.md#releases), extract the archive, enter its directory and run `./bloodstream demo`. The binary requires libcurl.
+[Download the release](https://github.com/aashsach/bloodstream/releases/latest) for Apple silicon or Linux x86-64/ARM64. [Verify the checksum](docs/deploy.md#releases), extract the archive, enter its directory and run `./bloodstream demo`.
 
-To build from source, use Blood 0.0.28, a C toolchain and libcurl development headers. The first dependency fetch requires network access.
+To build from source, use Blood 0.0.28 and a C toolchain. The first build downloads pinned AWS-LC libraries for TLS. Linux also needs libatomic. See [which features require other languages and libraries](docs/languages.md).
 
 ```sh
 git clone https://github.com/aashsach/bloodstream.git
@@ -33,6 +33,8 @@ assistant: Hello from Bloodstream
 ```
 
 Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known audio buffer, so you can check the entire path down to the last sample.
+
+For browser or Node audio processing, run `sh wasm/build.sh` to build [the standalone WebAssembly module](wasm/). It resamples PCM and detects speech locally. The server and provider connections still run natively.
 
 ### Conversation flows
 

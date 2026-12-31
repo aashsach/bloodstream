@@ -1,6 +1,6 @@
 namespace openai
 
-// Parser fixtures never own a native request.
+// Parser fixtures never own a provider request.
 priv fn release_fixture(move s: Stream) {
     let Stream { id, .. } = move s
     assert id == 0
@@ -69,7 +69,7 @@ test "stream errors are sanitized and partial chat output cannot complete" {
 }
 
 test "cancel and replace streaming requests before network dispatch" {
-    provide { Curl } {
+    provide { Transport.Live } {
         let c = Config { base: "http://127.0.0.1:1", key: "dummy", stt: "gpt-transcribe" }
         let a = Stream.new()
         let b = Stream.new()
@@ -87,7 +87,7 @@ test "cancel and replace streaming requests before network dispatch" {
 }
 
 test "streaming transcription requires a stream-capable model" {
-    provide { Curl } {
+    provide { Transport.Live } {
         let s = Stream.new()
         defer Stream.release(move s)
         let c = Config { key: "dummy", stt: "whisper-1" }
@@ -133,8 +133,8 @@ test "nonblocking flow only emits validated replies after HTTP completion" {
     assert eof(s)? == .Reply(.Invoke(flows.Call { id: "c1", name: "find", arguments: "{}" }))
 }
 
-test "cancel a nonblocking flow and replace it without sharing native handles" {
-    provide { Curl } {
+test "cancel a nonblocking flow and replace it without sharing request IDs" {
+    provide { Transport.Live } {
         let c = Config { base: "http://127.0.0.1:1", key: "dummy" }
         let s = Stream.new()
         defer Stream.release(move s)

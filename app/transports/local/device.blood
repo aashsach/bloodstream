@@ -1,0 +1,197 @@
+namespace local
+
+pub layer Hardware = { PcmMemory, Toolbox }
+
+// One controller per AudioQueue layer. Callback threads receive only ctx and
+// never take the controller lock. All handles are disposed before freeing ctx.
+priv linear struct Controller {
+    watcher: Option<std.sys.SignalWatcher> = .None
+    ctx: u64 = 0
+    mic: u64 = 0
+    speaker: u64 = 0
+    voice: u64 = 0
+    buffers: [u64; 3] = [0, 0, 0]
+    started: bool = false
+}
+
+priv fn release_device(move d: Controller) needs { Hardware, std.sys.Signals } {
+    let Controller { ctx, mic, speaker, voice, watcher, .. } = move d
+    if std.os.target() is .MacOs {
+        if ctx != 0 { publish(ctx + CLOSING, 1) }
+        if voice != 0 {
+            let _stop = Toolbox.stop_unit(voice)
+            let _uninit = Toolbox.uninitialize(voice)
+            let _free = Toolbox.dispose_unit(voice)
+        }
+        if mic != 0 { let _in = Toolbox.dispose(mic, 1) }
+        if speaker != 0 { let _out = Toolbox.dispose(speaker, 1) }
+        PcmMemory.release(ctx)
+    }
+    match move watcher { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => () }
+}
+
+priv fn shutdown(mut d: Controller) needs { Hardware, std.sys.Signals } {
+    release_device(std.mem.replace(mut d, Controller {}))
+}
+
+priv fn start_voice_unit(mut d: Controller) -> i32 needs { Hardware } {
+    let component = Toolbox.component(0, VoiceDescription {})
+    if component == 0 { return -1 }
+    let code = Toolbox.instance(component, mut d.voice)
+    if code != 0 { return code }
+    let unit = d.voice
+    publish(d.ctx + VOICE, unit)
+    let enabled = 1u32
+    let bypass = 0u32
+    let pcm = StreamFormat { rate: 24000.0 }
+    let input = RenderCallback { fn_ptr: Toolbox.voice_input(), ctx: d.ctx }
+    let output = RenderCallback { fn_ptr: Toolbox.voice_output(), ctx: d.ctx }
+    // AudioUnitProperties.h scopes are global (0), input (1) and output (2).
+    // EnableIO on both buses. Bus 1 feeds the mic, bus 0 supplies the echo reference.
+    code = Toolbox.flag(unit, 2003, 1, 1, mut enabled, 4)
+    if code == 0 { code = Toolbox.flag(unit, 2003, 2, 0, mut enabled, 4) }
+    if code == 0 { code = Toolbox.format(unit, 8, 2, 1, pcm, 40) }
+    if code == 0 { code = Toolbox.format(unit, 8, 1, 0, pcm, 40) }
+    if code == 0 { code = Toolbox.callback(unit, 2005, 0, 1, input, 16) }
+    if code == 0 { code = Toolbox.callback(unit, 23, 1, 0, output, 16) }
+    if code == 0 { code = Toolbox.flag(unit, 2100, 0, 1, mut bypass, 4) }
+    if code == 0 { code = Toolbox.initialize(unit) }
+    if code == 0 { code = Toolbox.start_unit(unit) }
+    code
+}
+
+priv fn start_queues(mut d: Controller, duplex: bool) -> i32 needs { Hardware } {
+    let code = Toolbox.input(StreamFormat { rate: 16000.0 }, Toolbox.microphone(), d.ctx, 0, 0, 0, mut d.mic)
+    if code != 0 { return code }
+    if duplex {
+        code = Toolbox.output(StreamFormat { rate: 24000.0 }, Toolbox.speaker(), d.ctx, 0, 0, 0, mut d.speaker)
+        if code != 0 { return code }
+    }
+    for i in 0..3u64 {
+        let buffer = 0u64
+        code = Toolbox.buffer(d.mic, MIC_FRAME.to_u32(), mut buffer)
+        if code == 0 { code = Toolbox.enqueue(d.mic, buffer, 0, 0) }
+        if code == 0 && duplex { code = Toolbox.buffer(d.speaker, PLAY_FRAME.to_u32(), mut d.buffers[i]) }
+        if code != 0 { return code }
+    }
+    Toolbox.start(d.mic, 0)
+}
+
+priv fn start_device(mut d: Controller, voice: bool, duplex: bool) -> i32 needs { Hardware, std.sys.Signals } {
+    if std.os.target() is .MacOs {
+        if d.ctx != 0 { return -1 }
+        d.ctx = PcmMemory.allocate(1, CONTEXT_SIZE)
+        if d.ctx == 0 { return -1 }
+        if duplex {
+            let watch = std.sys.Signals.open([.Int]) ?? { shutdown(mut d); return -1 }
+            if std.mem.replace(mut d.watcher, .Some(move watch)) is .Some(old) {
+                std.sys.Signals.close(move old) ?? ()
+            }
+        }
+        let code = if voice { start_voice_unit(mut d) } else { start_queues(mut d, duplex) }
+        if code != 0 { shutdown(mut d) }
+        return code
+    }
+    -1
+}
+
+priv fn failed(d: Controller) -> bool needs { PcmMemory } {
+    d.ctx == 0 || acquire(d.ctx + FAILED) != 0
+}
+
+priv fn read_device(d: Controller, mut dst: [u8]) -> i32 needs { PcmMemory } {
+    let n = if d.voice != 0 { PLAY_FRAME } else { MIC_FRAME }
+    if failed(d) || dst.len() < n { return -1 }
+    if pcm_pop(mic_ring(d.ctx), d.ctx + SCRATCH, n, true) == 0 { return 0 }
+    let _data = PcmMemory.get(mut dst, d.ctx + SCRATCH, n)
+    if d.voice != 0 { 2 } else { 1 }
+}
+
+priv fn submit_audio(mut d: Controller, bytes: [u8]) -> i32 needs { Hardware, std.Unsafe } {
+    if failed(d) || bytes.is_empty() || bytes.len() > CAPACITY || bytes.len() % 2 != 0 { return -1 }
+    if !pcm_push(speaker_ring(d.ctx), 0, bytes.len(), bytes) { return 0 }
+    if std.os.target() is .MacOs {
+        if d.voice == 0 && !d.started {
+            for buffer in d.buffers { refill(d.ctx, d.speaker, buffer, true) }
+            if failed(d) || Toolbox.start(d.speaker, 0) != 0 { return -1 }
+            d.started = true
+        }
+    }
+    1
+}
+
+priv fn queued(d: Controller) -> u64 needs { PcmMemory } {
+    if d.ctx == 0 { return 0 }
+    pcm_produced(speaker_ring(d.ctx)) - acquire(d.ctx + PLAYED)
+}
+
+priv fn discard_audio(mut d: Controller) -> i32 needs { Hardware } {
+    if failed(d) { return -1 }
+    let fifo = speaker_ring(d.ctx)
+    let end = pcm_produced(fifo)
+    if d.voice != 0 { publish(d.ctx + DISCARD, end); return 0 }
+    if std.os.target() is .MacOs {
+        if d.started {
+            publish(d.ctx + RESETTING, 1)
+            let code = Toolbox.stop(d.speaker, 1)
+            if code != 0 { return code }
+            d.started = false
+            pcm_consume(fifo, end)
+            publish(d.ctx + PLAYED, end)
+            publish(d.ctx + RESETTING, 0)
+        }
+    }
+    0
+}
+
+priv fn record(mut dst: Vec<u8>) -> i32 needs { Hardware, std.sys.Clock, std.sys.Signals } {
+    if std.os.target() is .MacOs {
+        if dst.is_empty() || dst.len() > 1920000 || dst.len() % MIC_FRAME != 0 { return -1 }
+        let d = Controller {}
+        defer release_device(move d)
+        let code = start_device(mut d, false, false)
+        if code != 0 { return code }
+        let used = 0u64
+        let deadline = std.sys.Clock.now() + (dst.len() / 320 + 500) * 10000000
+        while std.sys.Clock.now() < deadline {
+            let got = read_device(d, mut dst.items.slice_mut(used, used + MIC_FRAME))
+            if got < 0 { return got }
+            if got == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 10000000 }); continue }
+            used += MIC_FRAME
+            if used == dst.len() { return 0 }
+        }
+    }
+    -1
+}
+
+priv fn dispose_output(queue: u64) needs { Toolbox } {
+    let _free = Toolbox.dispose(queue, 1)
+}
+
+priv fn play_once(bytes: [u8], rate: u32) -> i32 needs { Hardware, std.Unsafe, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        if (rate != 16000 && rate != 24000) || bytes.is_empty() || bytes.len() % 2 != 0 ||
+            bytes.len() > rate.to_u64() * 120 { return -1 }
+        let queue = 0u64
+        let code = Toolbox.output(StreamFormat { rate: rate.to_f64() }, Toolbox.drain(), 0, 0, 0, 0, mut queue)
+        if code != 0 { return code }
+        defer dispose_output(queue)
+        let buffer = 0u64
+        code = Toolbox.buffer(queue, bytes.len().to_u32(), mut buffer)
+        if code != 0 { return code }
+        let _copy = PcmMemory.put(queue_data(buffer), bytes, bytes.len())
+        queue_size(buffer, bytes.len().to_u32())
+        code = Toolbox.enqueue(queue, buffer, 0, 0)
+        if code == 0 { code = Toolbox.start(queue, 0) }
+        if code == 0 { code = Toolbox.stop(queue, 0) }
+        if code != 0 { return code }
+        let running = 1u32
+        let size = 4u32
+        for _ in 0..(bytes.len() * 50 / rate.to_u64() + 500) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+            code = Toolbox.get(queue, 0x6171726e, mut running, mut size) // 'aqrn'
+            if code != 0 || running == 0 { return code }
+        }
+    }
+    -1
+}

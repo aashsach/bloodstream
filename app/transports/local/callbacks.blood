@@ -1,0 +1,97 @@
+namespace local
+
+// A single pinned allocation shared by the device and the polling owner.
+// All offsets are in bytes. Keep these words aligned for atomic operations.
+priv const CLOSING: u64 = 0
+priv const FAILED: u64 = 8
+priv const RESETTING: u64 = 16
+priv const PLAYED: u64 = 24
+priv const DISCARD: u64 = 32
+priv const VOICE: u64 = 40
+priv const INPUT: u64 = 48
+priv const OUTPUT: u64 = INPUT + RING_BYTES
+priv const SCRATCH: u64 = OUTPUT + RING_BYTES
+priv const CONTEXT_SIZE: u64 = SCRATCH + PLAY_FRAME
+
+priv fn mic_ring(ctx: u64) -> Ring { Ring { base: ctx + INPUT } }
+priv fn speaker_ring(ctx: u64) -> Ring { Ring { base: ctx + OUTPUT } }
+
+// The 64-bit AudioQueueBuffer has mAudioData at byte 8, mAudioDataByteSize at
+// 16 and mUserData at 24. Only the latter two fields are writable.
+priv fn queue_data(buffer: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(buffer + 8).read()
+}
+priv fn queue_size(buffer: u64, bytes: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(buffer + 16).write(bytes)
+}
+
+@target(os: "macos")
+@c_fn("bloodstream_mic")
+priv fn on_mic(ctx: u64, queue: u64, buffer: u64, _stamp: u64, _count: u32, _packets: u64) {
+    provide { std.Unsafe, PcmMemory, Toolbox } {
+        if acquire(ctx + CLOSING) != 0 { return }
+        let n = std.ffi.Ptr.from_raw<u32>(buffer + 16).read().to_u64()
+        if n > MIC_FRAME || n % 2 != 0 || (n != 0 && !pcm_push(mic_ring(ctx), queue_data(buffer), n)) ||
+            Toolbox.enqueue(queue, buffer, 0, 0) != 0 { publish(ctx + FAILED, 1) }
+    }
+}
+
+priv fn refill(ctx: u64, queue: u64, buffer: u64, first: bool)
+    needs { std.Unsafe, PcmMemory, Toolbox } {
+    // Track only real audio returned by the device, excluding zero padding.
+    let sent = std.ffi.MutPtr.from_raw<u64>(buffer + 24)
+    if !first { publish(ctx + PLAYED, acquire(ctx + PLAYED) + sent.read()) }
+    sent.write(pcm_render(speaker_ring(ctx), 0, queue_data(buffer), PLAY_FRAME))
+    queue_size(buffer, PLAY_FRAME.to_u32())
+    if Toolbox.enqueue(queue, buffer, 0, 0) != 0 { publish(ctx + FAILED, 1) }
+}
+
+@target(os: "macos")
+@c_fn("bloodstream_speaker")
+priv fn on_speaker(ctx: u64, queue: u64, buffer: u64) {
+    provide { std.Unsafe, PcmMemory, Toolbox } {
+        if acquire(ctx + CLOSING) == 0 && acquire(ctx + RESETTING) == 0 {
+            refill(ctx, queue, buffer, false)
+        }
+    }
+}
+
+@target(os: "macos")
+@c_fn("bloodstream_drain")
+priv fn on_drain(_ctx: u64, _queue: u64, _buffer: u64) {
+    // One-shot playback submits the entire reply before starting.
+}
+
+@target(os: "macos")
+@c_fn("bloodstream_voice_input")
+priv fn on_voice_input(ctx: u64, flags: u64, stamp: u64, bus: u32, frames: u32, _unused: u64) -> i32 {
+    provide { PcmMemory, Toolbox } {
+        if acquire(ctx + CLOSING) != 0 || frames == 0 { return 0 }
+        if frames.to_u64() > CAPACITY / 2 { publish(ctx + FAILED, 1); return -50 }
+        let mono = MonoBuffer { bytes: frames * 2 }
+        let status = Toolbox.render(acquire(ctx + VOICE), flags, stamp, bus, frames, mut mono)
+        if status != 0 || mono.data == 0 || mono.bytes != frames * 2 ||
+            !pcm_push(mic_ring(ctx), mono.data, mono.bytes.to_u64()) { publish(ctx + FAILED, 1) }
+        status
+    }
+}
+
+@target(os: "macos")
+@c_fn("bloodstream_voice_output")
+priv fn on_voice_output(ctx: u64, _flags: u64, _stamp: u64, _bus: u32, frames: u32, list: u64) -> i32 {
+    provide { std.Unsafe, PcmMemory } {
+        if frames == 0 { return 0 }
+        if list == 0 || frames.to_u64() > CAPACITY / 2 { publish(ctx + FAILED, 1); return -50 }
+        let mono = std.ffi.Ptr.from_raw<MonoBuffer>(list).read()
+        if mono.count != 1 || mono.data == 0 || mono.bytes < frames * 2 {
+            publish(ctx + FAILED, 1)
+            return -50
+        }
+        std.ffi.MutPtr.from_raw<u32>(list + 12).write(frames * 2)
+        // Only the preceding render block has left the speaker queue.
+        let fifo = speaker_ring(ctx)
+        publish(ctx + PLAYED, pcm_consumed(fifo))
+        let _used = pcm_render(fifo, acquire(ctx + DISCARD), mono.data, frames.to_u64() * 2)
+        0
+    }
+}

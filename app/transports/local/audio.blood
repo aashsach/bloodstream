@@ -1,27 +1,14 @@
 namespace local
 
-pub extern service Hardware {
-    fn duplex_open(voice: i32) -> i32 = "bloodstream_duplex_open"
-    fn duplex_read(mut data: [u8]) -> i32 = "bloodstream_duplex_read"
-    fn duplex_write(data: [u8]) -> i32 = "bloodstream_duplex_write"
-    fn duplex_queued() -> u64 = "bloodstream_duplex_queued"
-    fn duplex_pending() -> i32 = "bloodstream_duplex_pending"
-    fn duplex_interrupt() -> i32 = "bloodstream_duplex_interrupt"
-    fn duplex_stopping() -> i32 = "bloodstream_duplex_stopping"
-    fn duplex_close() = "bloodstream_duplex_close"
-    fn record(mut data: [u8]) -> i32 = "bloodstream_record"
-    fn play(data: [u8], rate: u32) -> i32 = "bloodstream_play"
-}
-
 pub service Device {
     fn capture() -> frames.Audio fails { services.Failure }
     fn play(clip: frames.Audio) fails { services.Failure }
 }
 
-pub layer DefaultDevice: Device needs { Hardware, std.sys.Stdio } {
+pub layer DefaultDevice: Device needs { Hardware, std.Unsafe, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     fn capture() -> frames.Audio fails { services.Failure } {
         let pcm = Vec.filled<u8>(96000, 0)
-        let code = Hardware.record(mut pcm.items.slice_mut(0, 96000))
+        let code = record(mut pcm)
         if code != 0 {
             std.sys.Stdio.eprintln("Microphone failed ($code). Check macOS microphone permission and the default input.")
             fail services.Failure { reason: "capture failed" }
@@ -29,7 +16,7 @@ pub layer DefaultDevice: Device needs { Hardware, std.sys.Stdio } {
         frames.Audio { pcm }
     }
     fn play(clip: frames.Audio) fails { services.Failure } {
-        let code = Hardware.play(clip.pcm, clip.rate)
+        let code = play_once(clip.pcm, clip.rate)
         if code != 0 {
             std.sys.Stdio.eprintln("Speaker playback failed ($code). Check the default output.")
             fail services.Failure { reason: "playback failed" }

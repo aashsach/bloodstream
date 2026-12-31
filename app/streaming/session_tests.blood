@@ -21,11 +21,11 @@ test "continuous microphone routes two VAD turns and remembers both" {
         fixture(mut input, 8, 10)
         fixture(mut input, 0, 56)
     }
-    provide { std.sys.Host, openai.Curl, local.Silero, local.Simulated(input) } {
+    provide { std.sys.Host, openai.Transport.Live, std.Unsafe, local.Silero.Live, local.Simulated(input) } {
         let s = Session { config: openai.Config { key: "" }, scripted: true }
         defer Session.release(move s)
         let vad = audio.Vad.new(600, 25)
-        microphone(mut s, mut vad, 2)?
+        capture(mut s, mut vad, 2)?
         assert s.completed == 2 && s.history.len() == 4
         assert s.interrupted == 0
         assert local.PlaybackLog.submitted_bytes() == 23040
@@ -38,11 +38,11 @@ test "speech onset cuts off a queued answer and rolls back the interrupted excha
     fixture(mut input, 0, 31)
     fixture(mut input, 8, 10)
     fixture(mut input, 0, 56)
-    provide { std.sys.Host, openai.Curl, local.Silero, local.Simulated(input) } {
+    provide { std.sys.Host, openai.Transport.Live, std.Unsafe, local.Silero.Live, local.Simulated(input) } {
         let s = Session { config: openai.Config { key: "" }, scripted: true }
         defer Session.release(move s)
         let vad = audio.Vad.new(600, 25)
-        microphone(mut s, mut vad, 0)?
+        capture(mut s, mut vad, 0)?
         assert s.completed == 1 && s.history.len() == 2
         assert s.interrupted == 1
         assert local.PlaybackLog.submitted_bytes() > 11520
@@ -57,7 +57,7 @@ test "split recognition at a quiet frame with a bounded tail" {
 }
 
 test "long conversations retain twelve completed pairs and discard partial replies" {
-    provide { openai.Curl, std.sys.Clock.Fixed } {
+    provide { openai.Transport.Live, std.sys.Clock.Fixed } {
         let s = Session { config: openai.Config { key: "" }, scripted: true }
         defer Session.release(move s)
         for i in 0..15u64 {
@@ -77,11 +77,11 @@ test "a duration limit preserves continuous speech and waits for an actual pause
     let input: Vec<frames.Audio> = []
     fixture(mut input, 8, 3010)
     fixture(mut input, 0, 56)
-    provide { std.sys.Host, openai.Curl, local.Silero, local.Simulated(input) } {
+    provide { std.sys.Host, openai.Transport.Live, std.Unsafe, local.Silero.Live, local.Simulated(input) } {
         let s = Session { config: openai.Config { key: "" }, scripted: true }
         defer Session.release(move s)
         let vad = audio.Vad.new(600, 25)
-        microphone(mut s, mut vad, 0)?
+        capture(mut s, mut vad, 0)?
         assert s.completed == 1 && s.interrupted == 0
         assert local.PlaybackLog.submitted_bytes() == 11520
     }
@@ -95,7 +95,7 @@ test "numeric punctuation waits for the next delta or end of answer" {
 }
 
 test "streaming booking discards late tool results and commits only after drain" {
-    provide { openai.Curl, std.sys.Clock.Fixed, booking.Handlers } {
+    provide { openai.Transport.Live, std.sys.Clock.Fixed, booking.Handlers } {
         let s = open(Options { config: openai.Config { key: "" }, booking_flow: true, scripted: true }, 321)?
         defer Session.release(move s)
         let clip = frames.Audio { pcm: [0, 0] }

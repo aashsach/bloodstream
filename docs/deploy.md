@@ -10,7 +10,7 @@ blood check && blood test && blood build --release
 ./bloodstream stream-mock --serve
 ```
 
-The native server uses libcurl. Linux builds require a C toolchain and the libcurl development package. Only macOS builds include AudioQueue. See [provider settings](providers.md) before enabling paid calls.
+Blood's HTTP client and Realtime sockets use TLS 1.3 through `tls.awslc`. The build needs a C toolchain for that package and fetches pinned static AWS-LC archives. On Linux, install `ca-certificates` and `libatomic1` (Ubuntu package names). Only macOS builds include AudioToolbox. See [provider settings](providers.md) before enabling paid calls.
 
 ## Container
 
@@ -35,7 +35,7 @@ The native default is loopback. `--bind-all` listens on all IPv4 interfaces and 
 
 ## Releases
 
-The [workflow](../.github/workflows/build.yml) builds Linux x86-64, Linux ARM64 and macOS ARM64 archives. Pull requests and pushes to main run tests and upload workflow artifacts. A pushed `v*` tag also creates a GitHub release after all build jobs pass. Verify a downloaded archive with its matching checksum file in the same directory.
+The [workflow](../.github/workflows/build.yml) builds Linux x86-64, Linux ARM64 and macOS ARM64 archives plus the [standalone WebAssembly audio module](../wasm/). Pull requests and pushes to main run tests and upload workflow artifacts. A pushed `v*` tag also creates a GitHub release after all build jobs pass. Verify a downloaded archive with its matching checksum file in the same directory. For the Wasm module, run `shasum -a 256 -c bloodstream.wasm.sha256`.
 
 ```sh
 shasum -a 256 -c bloodstream-linux-arm64.sha256

@@ -7,6 +7,8 @@
 *.o
 *.obj
 /bloodstream
+/wasm/*.wasm
+/wasm/*.wasm.sha256
 
 # Beads / Dolt files (added by bd init)
 .dolt/

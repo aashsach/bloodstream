@@ -1,0 +1,148 @@
+namespace openai
+
+// Only IDs cross the command queue. Cancelling before the worker claims a
+// request immediately drops its audio. IDs never repeat within the layer.
+@derive(Copy) priv enum Command { Open(u64), Read(u64), Cancel(u64) }
+priv struct Part { data: Vec<u8> = [], status: i32 = 0 }
+priv struct Pending {
+    owner: u64
+    request: Option<Request> = .None
+    part: Option<Part> = .None
+}
+
+pub shareable service Transport {
+    fn begin(move r: Request) -> u64
+    fn cancel(id: u64)
+    fn poll(id: u64) -> Part
+    fn wait_ns(id: u64) -> u64
+    fn owner(session: u64)
+    fn ready() -> Vec<u64>
+    fn active(id: u64) -> bool
+    fn has_ready() -> bool
+    fn attach(move wake: std.sys.Waker)
+    fn commands() -> Vec<Command>
+    fn claim(id: u64) -> Option<Request>
+    fn deliver(id: u64, move part: Part)
+    fn stopped()
+}
+
+priv const QUEUED_BYTES: u64 = 67108864
+priv struct Mailbox {
+    next: u64 = 0
+    owner: u64 = 0
+    closed: bool = false
+    queued: u64 = 0
+    pending: Map<u64, Pending> = Map.new<u64, Pending>()
+    requests: Vec<Command> = []
+    ready: Vec<u64> = []
+    wake: Option<std.sys.Waker> = .None
+}
+
+// Share the handle under the lock, then signal outside it. Only the first
+// command in each batch has to wake the reactor.
+priv fn Mailbox.push(mut m: Mailbox, cmd: Command) -> Option<std.sys.Waker> {
+    m.requests.push(cmd)
+    if m.requests.len() == 1 && m.wake is .Some(w) { return .Some(w.share()) }
+    .None
+}
+
+priv fn signal(move wake: Option<std.sys.Waker>) {
+    match move wake {
+        .Some(w) => { w.wake(); std.sys.Waker.release(move w) },
+        .None => (),
+    }
+}
+
+priv fn Mailbox.take(mut m: Mailbox, id: u64) -> (Part, Option<std.sys.Waker>) {
+    let .Some(p) = m.pending.remove(id) else { return (Part { status: -1 }, .None) }
+    let .Some(part) = std.mem.replace(mut p.part, .None) else {
+        m.pending.insert(id, move p)
+        return (Part { status: if m.closed { -1 } else { 0 } }, .None)
+    }
+    // Read just one chunk ahead. Deliver the final status on a separate poll
+    // so a response ending on a partial PCM sample is still validated.
+    let wake: Option<std.sys.Waker> = if part.status == 0 { m.push(.Read(id)) } else { .None }
+    if part.status != 0 && !part.data.is_empty() { p.part = .Some(Part { status: part.status }) }
+    m.pending.insert(id, move p)
+    (part, move wake)
+}
+
+priv fn release_mailbox(move state: std.sync.Mutex<Mailbox>) {
+    let Mailbox { wake, .. } = std.sync.Mutex.into_inner(move state)
+    match move wake { .Some(w) => std.sys.Waker.release(move w), .None => () }
+}
+
+pub layer Transport.Live: Transport {
+    let state: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox {})
+    defer release_mailbox(move state)
+
+    fn begin(move r: Request) -> u64 {
+        let (id, wake) = state.with { mut m =>
+            if m.closed || m.requests.len() >= 8192 || r.body.len() > QUEUED_BYTES - m.queued {
+                (0u64, Option<std.sys.Waker>.None)
+            } else {
+                m.next += 1
+                let id = m.next
+                m.queued += r.body.len()
+                m.pending.insert(id, Pending { owner: m.owner, request: .Some(move r) })
+                (id, m.push(.Open(id)))
+            }
+        }
+        signal(move wake)
+        id
+    }
+    fn cancel(id: u64) {
+        let wake: Option<std.sys.Waker> = state.with { mut m =>
+            if m.pending.remove(id) is .Some(p) {
+                if p.request is .Some(r) { m.queued -= r.body.len(); .None }
+                else { m.push(.Cancel(id)) }
+            } else { .None }
+        }
+        signal(move wake)
+    }
+    fn poll(id: u64) -> Part {
+        let (part, wake) = state.with { mut m => m.take(id) }
+        signal(move wake)
+        part
+    }
+    fn wait_ns(id: u64) -> u64 {
+        state.with { mut m =>
+            if !m.closed && m.pending.get_view(id) is .Some(p) && p.part.is_none() { std.u64.MAX }
+            else { 0u64 }
+        }
+    }
+    fn owner(session: u64) { state.with { mut m => m.owner = session } }
+    fn ready() -> Vec<u64> { state.with { mut m => std.mem.take(mut m.ready) } }
+    fn active(id: u64) -> bool { state.with { mut m => m.pending.get_view(id).is_some() } }
+    fn has_ready() -> bool { state.with { mut m => !m.ready.is_empty() } }
+    fn attach(move wake: std.sys.Waker) {
+        let old = state.with { mut m => std.mem.replace(mut m.wake, .Some(move wake)) }
+        match move old { .Some(w) => std.sys.Waker.release(move w), .None => () }
+    }
+    fn commands() -> Vec<Command> { state.with { mut m => std.mem.take(mut m.requests) } }
+    fn claim(id: u64) -> Option<Request> {
+        state.with { mut m =>
+            if m.pending.remove(id) is .Some(p) {
+                let request = std.mem.replace(mut p.request, .None)
+                if request is .Some(r) { m.queued -= r.body.len() }
+                m.pending.insert(id, move p)
+                request
+            } else { .None }
+        }
+    }
+    fn deliver(id: u64, move part: Part) {
+        state.with { mut m =>
+            if m.pending.remove(id) is .Some(p) {
+                if p.owner != 0 { m.ready.push(p.owner) }
+                p.part = .Some(move part)
+                m.pending.insert(id, move p)
+            }
+        }
+    }
+    fn stopped() {
+        state.with { mut m =>
+            m.closed = true
+            for p in m.pending.values_view() { m.ready.push(p.owner) }
+        }
+    }
+}

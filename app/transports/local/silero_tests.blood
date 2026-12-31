@@ -1,0 +1,57 @@
+namespace local
+
+// Synthetic, shifting vowel followed by 1.56 seconds of silence.
+priv fn vowel() -> Vec<u8> {
+    let pcm = std.bytes.Bytes.with_capacity(110 * 640)
+    let phase: f64 = 0.0
+    for i in 0..(32 * 320u64) {
+        let t = i.to_f64() / 16000.0
+        let frequency = 110.0 + 10.0 * (7.0 * t).sin() + 16.0 * t
+        phase += std.f64.TAU * frequency / 16000.0
+        let centers: [f64; 3] = [700.0 + 120.0 * (16.0 * t).sin(), 1300.0 + 230.0 * (9.0 * t).cos(), 2400.0]
+        let value: f64 = 0.0
+        for harmonic in 1..=34u64 {
+            let k = harmonic.to_f64()
+            let gain: f64 = 0.15
+            for center in centers {
+                let d = (k * frequency - center) / 100.0
+                gain += (-d * d).exp()
+            }
+            value += gain * (k * phase).sin() / k.sqrt()
+        }
+        let sample = (value * 0.06 * (1.0 - (std.f64.TAU * 4.0 * t).cos()) * 32767.0).to_i64()
+        pcm.push_u16_le((if sample < 0 { sample + 65536 } else { sample }).to_u16())
+    }
+    pcm.push_bytes(Vec.filled<u8>(78 * 640, 0))
+    std.bytes.Bytes.into_vec(move pcm)
+}
+
+test "Silero vowel has a high speech score, quiet tail and reproducible reset" {
+    provide { std.sys.Host, std.Unsafe, Silero.Live } {
+        let .Some(root) = std.sys.Env.var("BLOODSTREAM_TEST_SILERO_DIR") else {
+            std.r#test.skip("set BLOODSTREAM_TEST_SILERO_DIR to the installed native model")
+            return
+        }
+        let pcm = vowel()
+        assert Silero.open(root) == 0
+        assert Silero.open(root) == -1
+        assert Silero.score(b"") == -1
+        for _ in 0..2u64 {
+            let peak: i32 = 0
+            let score: i32 = 0
+            for n in 0..110u64 {
+                score = Silero.score(pcm.view_of()[n * 640..(n + 1) * 640])
+                assert score >= 0 && score <= 1000
+                if n == 0 { assert score == 0 }
+                if n < 32 && score > peak { peak = score }
+            }
+            assert peak > 700 && score < 100
+            Silero.reset()
+        }
+        Silero.close()
+        assert Silero.score(pcm.view_of()[..640]) == -1
+        if std.sys.Env.var("BLOODSTREAM_TEST_SILERO_PCM") is .Some(path) {
+            std.sys.Fs.write(path, pcm)?
+        }
+    }
+}

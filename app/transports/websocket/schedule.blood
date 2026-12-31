@@ -27,7 +27,7 @@ priv fn enqueue(mut c: Client, mut ready: Vec<u64>) {
 /// Each connection contributes one deadline. Ready buffered work gets the next
 /// iteration. A blocked write waits for writable readiness or its stall limit.
 priv fn schedule_client(mut c: Client, fd: std.os.Fd, mut poll: std.sys.Poller) -> u64
-    needs { std.sys.Clock, std.sys.Poll, openai.Curl } fails { std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Poll, openai.Transport } fails { std.sys.IoError } {
     let writing = !c.out.bytes.is_empty()
     if c.writing != writing {
         let interest = std.sys.Interest.of(.Readable)
@@ -64,7 +64,7 @@ test "dense timer slots move with the last connection on removal" {
 }
 
 test "a client sleeps until its deadline and only watches writes under backpressure" {
-    provide { std.sys.Poll.Test, std.sys.Clock.Fixed, openai.Curl } {
+    provide { std.sys.Poll.Test, std.sys.Clock.Fixed, openai.Transport.Live } {
         let poll = std.sys.Poll.open()?
         defer std.sys.Poll.close(mut poll) ?? ()
         let fd = std.os.from_raw(42)

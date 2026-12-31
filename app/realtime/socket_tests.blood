@@ -1,0 +1,29 @@
+namespace realtime
+
+test "Realtime restricts the cleartext loopback port and dummy key to simulations" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOODSTREAM_REALTIME_FIXTURE_PORT", "8123")
+        std.sys.Env.TestControl.set("OPENAI_API_KEY", "isolated-test-key")
+        let real = config(false, false)?
+        let fixture = config(false, true)?
+        assert real.port == 0 && real.key == "isolated-test-key"
+        assert fixture.port == 8123 && fixture.key == "dummy"
+    }
+}
+
+test "Realtime refuses an empty trust store before sending any data" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+        provide { std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty } {
+            let failed = try {
+                match move connect(0)? {
+                    .Some(socket) => close_peer(move socket),
+                    .None => (),
+                }
+                false
+            } catch {
+                services.Failure { reason } => reason == "Realtime server TLS verification failed",
+            }
+            assert failed
+        }
+    }
+}

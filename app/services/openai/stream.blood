@@ -12,7 +12,7 @@ pub enum Event {
 @derive(Copy, Eq)
 priv enum Kind { Transcription, Chat, Speech, Deepgram, Flow }
 
-/// A stream owns at most one native request. A new request replaces the
+/// A stream owns at most one provider request. A new request replaces the
 /// previous one. Keep the stream on its dispatcher and release it on exit.
 pub linear struct Stream {
     priv id: u64 = 0
@@ -27,33 +27,33 @@ pub fn Stream.new() -> Stream { Stream {} }
 
 /// An SSE packet may contain several events. Consume complete lines before
 /// sleeping, but wait for the socket when a line or PCM sample is split.
-pub fn Stream.wait_ns(s: Stream) -> u64 needs { Curl } {
+pub fn Stream.wait_ns(s: Stream) -> u64 needs { Transport } {
     if s.id == 0 { return std.u64.MAX }
     let n = s.bytes.len()
     if s.kind is .Transcription | .Chat {
         if n > 0 && std.bytes.find_byte(s.bytes, 0, n, 10) < n { return 0 }
     } else if s.kind == .Speech && n >= 2 { return 0 }
-    Curl.wait_ns(s.id)
+    Transport.wait_ns(s.id)
 }
 
-pub fn Stream.release(move s: Stream) needs { Curl } {
+pub fn Stream.release(move s: Stream) needs { Transport } {
     let Stream { id, .. } = move s
-    if id != 0 { Curl.cancel(id) }
+    if id != 0 { Transport.cancel(id) }
 }
 
-pub fn Stream.cancel(mut s: Stream) needs { Curl } {
+pub fn Stream.cancel(mut s: Stream) needs { Transport } {
     Stream.release(std.mem.replace(mut s, Stream.new()))
 }
 
-priv fn start(mut s: Stream, kind: Kind, r: Request)
-    needs { Curl } fails { services.Failure } {
+priv fn start(mut s: Stream, kind: Kind, move r: Request)
+    needs { Transport } fails { services.Failure } {
     s.kind = kind
-    s.id = Curl.begin(r.url, r.auth, r.body, r.model, r.format)
+    s.id = Transport.begin(move r)
     if s.id == 0 { fail services.Failure { reason: "unable to start provider stream" } }
 }
 
 pub fn Stream.transcribe(mut s: Stream, c: Config, clip: frames.Audio)
-    needs { Curl } fails { services.Failure } {
+    needs { Transport } fails { services.Failure } {
     s.cancel()
     if c.input is .Deepgram(_) { return start(mut s, .Deepgram, recognize(c, clip)?)? }
     if c.stt.is_empty() || c.stt == "whisper-1" {
@@ -66,7 +66,7 @@ pub fn Stream.transcribe(mut s: Stream, c: Config, clip: frames.Audio)
 priv struct StreamingChat { model: str, messages: Vec<services.Message>, stream: bool = true }
 
 pub fn Stream.chat(mut s: Stream, c: Config, history: Vec<services.Message>)
-    needs { Curl } fails { services.Failure } {
+    needs { Transport } fails { services.Failure } {
     s.cancel()
     let body = std.json.encode(StreamingChat { model: c.llm.clone(), messages: history.clone() })
     start(mut s, .Chat, standard(c, "/chat/completions", body, "", JSON)?)?
@@ -75,14 +75,14 @@ pub fn Stream.chat(mut s: Stream, c: Config, history: Vec<services.Message>)
 /// Poll a complete model reply without blocking other sessions. Never expose
 /// partial function arguments to a handler, even if the network stalls.
 pub fn Stream.flow(mut s: Stream, c: Config, request: flows.Request)
-    needs { Curl } fails { services.Failure } {
+    needs { Transport } fails { services.Failure } {
     s.cancel()
     let body = flow_body(c.llm, request)?
     start(mut s, .Flow, standard(c, "/chat/completions", body, "", JSON)?)?
 }
 
 pub fn Stream.speak(mut s: Stream, c: Config, text: str)
-    needs { Curl } fails { services.Failure } {
+    needs { Transport } fails { services.Failure } {
     s.cancel()
     start(mut s, .Speech, synthesize(c, text)?)?
 }
@@ -169,19 +169,17 @@ priv fn eof(s: Stream) -> Event fails { services.Failure } {
 }
 
 /// Return at most one text event or 40 ms of 24 kHz mono PCM16. EOF,
-/// provider errors and invalid framing all release the native handle.
-pub fn Stream.poll(mut s: Stream) -> Event needs { Curl } fails { services.Failure } {
+/// provider errors and invalid framing all retire the request ID.
+pub fn Stream.poll(mut s: Stream) -> Event needs { Transport } fails { services.Failure } {
     if s.id == 0 { return .Pending }
     errdefer s.cancel()
     let event = next_event(mut s)?
     if event is .Pending {
-        let buf = Vec.filled<u8>(1920, 0)
-        let used: u64 = 0
-        let code = Curl.poll(s.id, mut buf.items.slice_mut(0, 1920), mut used)
-        if code == 0 {
-            event = accept(mut s, buf[0..used])?
+        let part = Transport.poll(s.id)
+        if !part.data.is_empty() || part.status == 0 {
+            event = accept(mut s, part.data)?
         } else {
-            status(code)?
+            status(part.status)?
             event = eof(s)?
         }
     }

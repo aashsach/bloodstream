@@ -1,0 +1,75 @@
+namespace openai
+
+priv fn fixture_request() -> Request {
+    Request { url: "http://127.0.0.1:1/test", auth: "Authorization: Bearer dummy", body: [1] }
+}
+
+test "provider queue drops a cancelled upload and ignores stale results" {
+    provide { Transport.Live } {
+        Transport.owner(40)
+        let old = Transport.begin(fixture_request())
+        Transport.cancel(old)
+        assert Transport.claim(old).is_none()
+        Transport.owner(41)
+        let current = Transport.begin(fixture_request())
+        assert Transport.claim(current).is_some()
+        Transport.deliver(old, Part { data: [99] })
+        assert !Transport.has_ready()
+        assert Transport.wait_ns(current) == std.u64.MAX
+        Transport.deliver(current, Part { data: [2, 3], status: 200 })
+        assert Transport.ready() == [41u64]
+        assert Transport.poll(current).data == [2u8, 3]
+        assert Transport.wait_ns(current) == 0
+        assert Transport.poll(current).status == 200
+        Transport.cancel(current)
+    }
+}
+
+test "streaming worker reads only after the dispatcher consumes the previous chunk" {
+    provide { Transport.Live } {
+        let id = Transport.begin(fixture_request())
+        assert Transport.commands().len() == 1
+        assert Transport.claim(id).is_some()
+        Transport.deliver(id, Part { data: [1] })
+        assert Transport.commands().is_empty()
+        assert Transport.poll(id).data == [1u8]
+        assert Transport.commands().len() == 1
+        assert Transport.poll(id).data.is_empty()
+        assert Transport.commands().is_empty()
+        Transport.stopped()
+        assert Transport.poll(id).status < 0
+        assert Transport.begin(fixture_request()) == 0
+        Transport.cancel(id)
+    }
+}
+
+// Make both opens fail synchronously so the HTTP reactor can recycle its
+// only slot before the next submission. No socket or external service is used.
+priv layer RefusedDial: std.sys.Net needs { std.sys.Net } {
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "refused fixture")
+    }
+    ..
+}
+
+test "immediate connection failures keep distinct owners and wake for retries" {
+    provide { std.sys.Host, Transport.Live, tls.Disabled, http.LiteralLookup } {
+        provide { RefusedDial, std.sys.Clock.Test, std.sys.Poll.Test } {
+            let cfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+            let n = Network { core: http.ClientReactorCore.open(cfg)? }
+            defer close_network(move n)
+            Transport.owner(17)
+            let first = Transport.begin(fixture_request())
+            Transport.owner(21)
+            let second = Transport.begin(fixture_request())
+            assert pump_network(mut n) == .Some(200000000)
+            assert !Transport.has_ready() && n.retries.len() == 2
+            Transport.cancel(first)
+            std.sys.Clock.Test.advance(std.time.millis(200))
+            assert pump_network(mut n).is_none()
+            assert Transport.ready() == [21u64]
+            assert Transport.poll(second).status == -7
+            Transport.cancel(second)
+        }
+    }
+}

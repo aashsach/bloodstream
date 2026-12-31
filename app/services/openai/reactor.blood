@@ -1,0 +1,218 @@
+namespace openai
+
+// The reactor owns the sockets and all linear body handles. The dispatcher
+// exchanges values with it and never blocks on DNS, TLS, or a response body.
+priv struct Flight {
+    id: u64 = 0
+    generation: u32 = 0
+    speech: bool = false
+    retry: Option<Request> = .None
+    body: Option<http.BodyHandle> = .None
+}
+
+priv struct Retry { id: u64, due: u64, request: Request }
+
+priv struct Network {
+    core: http.ClientReactorCore
+    flights: Vec<Flight> = Vec.new_linear<Flight>()
+    slots: Map<u64, u64> = Map.new<u64, u64>()
+    roots: Option<std.sync.Shared<tls.TrustStore>> = .None
+    retries: std.VecDeque<Retry> = std.VecDeque.new<Retry>()
+}
+
+priv fn Network.active(n: Network, slot: u32, gen: u32) -> u64 {
+    let i = slot.to_u64()
+    if i >= n.flights.len_linear() || n.flights[i].generation != gen { return 0 }
+    n.flights[i].id
+}
+
+priv fn discard_body(mut core: http.ClientReactorCore, move body: http.BodyHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let _ = core.submit_close(move body, .Abort, std.sys.Clock.now()) ?? .Closed
+}
+
+priv fn Network.release(mut n: Network, id: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let .Some(i) = n.slots.remove(id) else { return }
+    let Flight { body, generation, .. } = std.mem.replace(mut n.flights[i], Flight {})
+    match move body {
+        .Some(handle) => discard_body(mut n.core, move handle),
+        .None => {
+            let ticket = http.ReactorTicket { slot: i.to_u32(), gen: generation }
+            let _ = n.core.submit_cancel(ticket, std.sys.Clock.now())
+        },
+    }
+}
+
+priv fn close_network(move n: Network)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Network { core, flights, roots, .. } = move n
+    match move roots { .Some(store) => std.sync.Shared.release(move store), .None => () }
+    Vec.drain_with(move flights) { move f =>
+        let Flight { body, .. } = move f
+        match move body {
+            .Some(handle) => discard_body(mut core, move handle),
+            .None => (),
+        }
+    }
+    http.ClientReactorCore.shutdown(move core)
+}
+
+// A POST may only be retried after DNS or initial connection failure.
+// Never replay after any part of the request might have reached a provider.
+priv fn Network.failed(mut n: Network, id: u64, code: i32, move retry: Option<Request>)
+    needs { Transport, std.sys.Clock } {
+    if (code == -6 || code == -7) && retry is .Some(r) {
+        n.retries.push_back(Retry { id, due: std.sys.Clock.now() + 200000000, request: r })
+    } else {
+        Transport.deliver(id, Part { status: code })
+    }
+}
+
+priv fn Network.submit(mut n: Network, id: u64, move r: Request, first: bool)
+    needs { Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    if !Transport.active(id) { return }
+    // Failed opens can release their reactor slot synchronously. Consume the
+    // previous generation's failure before allocating another ticket.
+    n.drain()
+    let req = http_request(r, true) ?? {
+        Transport.deliver(id, Part { status: -1 })
+        return
+    }
+    let secure = r.url.starts_with("https://")
+    if secure && n.roots.is_none() {
+        let roots = tls.TrustStore.system() ?? {
+            Transport.deliver(id, Part { status: -1 })
+            return
+        }
+        let old = std.mem.replace(mut n.roots, .Some(std.sync.Shared.new(move roots)))
+        match move old { .Some(store) => std.sync.Shared.release(move store), .None => () }
+    }
+    let url = http.parse_url(r.url) ?? { Transport.deliver(id, Part { status: -1 }); return }
+    let addresses = http.HostLookup.resolve(url.host) ?? {
+        n.failed(id, -6, if first { .Some(move r) } else { .None })
+        return
+    }
+    if !Transport.active(id) { return }
+    let speech = r.format >= PCM
+    let retry: Option<Request> = if first { Option.Some(move r) } else { .None }
+    let ticket = try {
+        let roots: Option<std.sync.Shared<tls.TrustStore>> = if secure && n.roots is .Some(store) {
+            .Some(store.share())
+        } else { .None }
+        let prep = n.core.config().prepare_request_shared(move req, move roots, addresses)?
+        n.core.submit_open(move prep, std.sys.Clock.now())?
+    } catch {
+        err => { n.failed(id, error_code(err), move retry); return },
+    }
+    let i = ticket.slot.to_u64()
+    if n.flights.len_linear() <= i {
+        n.flights.reserve(i + 1 - n.flights.len_linear())
+        while n.flights.len_linear() <= i { n.flights.push_linear(Flight {}) }
+    }
+    assert n.flights[i].id == 0
+    n.flights[i].id = id
+    n.flights[i].generation = ticket.gen
+    n.flights[i].retry = move retry
+    n.flights[i].speech = speech
+    n.slots.insert(id, i)
+}
+
+priv fn Network.read(mut n: Network, id: u64)
+    needs { Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let .Some(i) = n.slots.lookup(id) else { return }
+    let .Some(body) = n.flights[i].body else { return }
+    try {
+        n.core.submit_read(body, 1920, std.sys.Clock.now())?
+    } catch {
+        err => { n.release(id); Transport.deliver(id, Part { status: error_code(err) }) },
+    }
+}
+
+priv fn Network.event(mut n: Network, move event: http.ReactorEvent)
+    needs { Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match move event {
+        .Opened { slot, gen, response } => {
+            let id = n.active(slot, gen)
+            let (code, headers, handle) = http.OpenedResponse.into_parts(move response)
+            if id == 0 { discard_body(mut n.core, move handle); return }
+            let i = slot.to_u64()
+            n.flights[i].retry = .None
+            let status = if n.flights[i].speech && code >= 200 && code < 300 && !speech_content_ok(headers) {
+                -61i32
+            } else { code.to_i32() }
+            let old = std.mem.replace(mut n.flights[i].body, .Some(move handle))
+            match move old { .Some(h) => discard_body(mut n.core, move h), .None => () }
+            if status < 200 || status >= 300 {
+                n.release(id)
+                Transport.deliver(id, Part { status })
+            } else { n.read(id) }
+        },
+        .OpenFailed { slot, gen, err, .. } => {
+            let id = n.active(slot, gen)
+            if id == 0 { return }
+            let retry = std.mem.replace(mut n.flights[slot.to_u64()].retry, .None)
+            n.release(id)
+            n.failed(id, error_code(err), move retry)
+        },
+        .ReadDone { slot, gen, chunk } => {
+            let id = n.active(slot, gen)
+            if id == 0 { return }
+            if chunk.done { n.release(id) }
+            Transport.deliver(id, Part { data: chunk.data, status: if chunk.done { 200 } else { 0 } })
+        },
+        .ReadFailed { slot, gen, err } => {
+            let id = n.active(slot, gen)
+            if id != 0 { n.release(id); Transport.deliver(id, Part { status: error_code(err) }) }
+        },
+        .Closed { .. } => (),
+    }
+}
+
+priv fn Network.drain(mut n: Network)
+    needs { Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    while n.core.has_events() {
+        Vec.drain_with(n.core.take_events()) { move ev => n.event(move ev) }
+    }
+}
+
+priv fn pump_network(mut n: Network) -> Option<u64>
+    needs { Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    n.drain()
+    Vec.drain_with(Transport.commands()) { move cmd =>
+        match move cmd {
+            .Open(id) => { if Transport.claim(id) is .Some(r) { n.submit(id, move r, true) } },
+            .Read(id) => n.read(id),
+            .Cancel(id) => n.release(id),
+        }
+    }
+    // Only pre-wire errors enter this FIFO. Cancellation removes the
+    // mailbox immediately, so a cancelled retry can never reach the wire.
+    while n.retries.front() is .Some(next) {
+        let now = std.sys.Clock.now()
+        if next.due > now { break }
+        let .Some(retry) = n.retries.pop_front() else { break }
+        n.submit(retry.id, retry.request, false)
+    }
+    n.drain()
+    // The last drain may have scheduled a retry with no live socket.
+    if n.retries.front() is .Some(next) {
+        .Some(std.u64.saturating_sub(next.due, std.sys.Clock.now()))
+    } else { .None }
+}
+
+pub fn network(wake: std.sys.Waker)
+    needs { Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { std.sys.IoError } {
+    defer { Transport.stopped(); wake.wake() }
+    let cfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    let n = Network { core: http.ClientReactorCore.open(cfg)? }
+    defer close_network(move n)
+    Transport.attach(n.core.waker(std.sys.WAKE_TOKEN)?)
+    while !std.tasks.scope_cancelled() {
+        let timeout = pump_network(mut n)
+        // Resolution, preparation and opening may fail without a socket event.
+        if Transport.has_ready() { wake.wake() }
+        let _ = n.core.poll_once(timeout)?
+    }
+}

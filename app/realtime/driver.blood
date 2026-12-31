@@ -1,10 +1,4 @@
 namespace realtime
-pub extern service Socket {
-    fn connect(port: u16) -> i32 = "bloodstream_rt_connect"
-    fn send(data: [u8]) -> i32 = "bloodstream_rt_send"
-    fn receive(mut data: [u8]) -> i32 = "bloodstream_rt_receive"
-    fn close() = "bloodstream_rt_close"
-}
 
 priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { services.Failure } {
     let b: Vec<u8> = std.sys.Random.bytes(4) ?? []
@@ -60,16 +54,14 @@ priv fn EchoGuard.filter(g: EchoGuard, clip: frames.Audio, now: u64) -> frames.A
 }
 
 priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex, local.Silero }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls, local.Duplex, local.Silero }
     fails { services.Failure, http.WsError } {
     let mode = options.mode
     if options.detector is .Silero(_) { local.Silero.reset() }
     let simulated = c.port != 0
     let ws = client(c)?
-    let result = Socket.connect(c.port)
-    if result == -2 { fail services.Failure { reason: "Realtime server TLS verification failed" } }
-    if result != 0 { return false }
-    defer Socket.close()
+    let .Some(socket) = connect(c.port)? else { return false }
+    defer close_peer(move socket)
     let guard = EchoGuard {}
     let ready = false
     defer { if ready && !simulated { local.close() } }
@@ -83,7 +75,7 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
     let stalled = false
     let next = start
     let tick = 0u64
-    let buf = Vec.filled<u8>(16384, 0)
+    let buf = std.bytes.Bytes.with_capacity(16384)
     loop {
         let now = std.sys.Clock.now()
         if s.life.expired("open", now) || s.life.expired("idle", now) { return false }
@@ -91,23 +83,26 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
         if ready && s.life.take_due("ping", now, 15000000000) {
             ws.send_ping([], mask()?)?
         }
+        let sent = 0u64
         if ws.has_tx() {
-            let n = Socket.send(ws.tx_view())
-            if n < 0 { return false }
-            if n == 0 {
-                if s.life.expired("write", now) { return false }
-                if !stalled { s.life.arm("write", now, 5000000000)?; stalled = true }
-            } else {
-                ws.consume_tx(n.to_u64())
-                if stalled { s.life.disarm("write"); stalled = false }
-            }
+            let .Some(n) = send(mut socket, ws.tx_view()) else { return false }
+            if n > 0 { ws.consume_tx(n); sent = n }
         }
-        let count = Socket.receive(mut buf.items.slice_mut(0, 16384))
-        if count < 0 { return false }
+        // A TLS read also drains accepted ciphertext. Count any outstanding
+        // wire bytes toward the stall deadline even if the WebSocket is empty.
+        if !receive(mut socket, mut buf) { return false }
+        if sent == 0 && (ws.has_tx() || pending(socket)) {
+            if s.life.expired("write", now) { return false }
+            if !stalled { s.life.arm("write", now, 5000000000)?; stalled = true }
+        } else if stalled {
+            s.life.disarm("write")
+            stalled = false
+        }
+        let count = buf.len()
         if count > 0 {
             s.life.arm("idle", now, 45000000000)?
             let events: Vec<http.WsEvent> = []
-            ws.receive(buf[0..count.to_u64()], mut events)?
+            ws.receive(buf, mut events)?
             for event in events {
                 match event {
                     .Opened { .. } => ws.send_text(update(c), mask()?)?,
@@ -168,7 +163,7 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
     }
     s.life.drain()
     ws.close(.NoStatus, mask()?)?
-    let _sent = Socket.send(ws.tx_view())
+    let _sent = send(mut socket, ws.tx_view())
     true
 }
 
@@ -182,7 +177,7 @@ pub struct Options {
 
 /// Run until Ctrl-C or the turn limit. Simulation uses only synthetic
 /// audio and a dummy key on loopback, and never opens a local device.
-pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex, local.Silero } fails { services.Failure } {
+pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls, local.Duplex, local.Silero } fails { services.Failure } {
     try {
         let c = config(options.transcribe, options.simulate)?
         let completed = 0u64

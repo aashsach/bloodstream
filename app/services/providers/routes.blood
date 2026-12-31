@@ -73,8 +73,8 @@ pub fn select(move config: Config) -> Config
     Config { input, output, ..config }
 }
 
-// Matches the request kinds in post.c. C derives headers and response guards
-// from this field, never from a URL substring or user-supplied header list.
+// Both HTTP paths select fixed headers, upload format and response limits
+// from the request kind, independent of any configured endpoint URL.
 priv const JSON: u8 = 0
 priv const WAV: u8 = 1
 priv const PCM: u8 = 2

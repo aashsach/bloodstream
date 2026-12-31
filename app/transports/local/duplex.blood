@@ -32,36 +32,48 @@ pub fn write(clip: frames.Audio) -> bool needs { Duplex } fails { services.Failu
     Duplex.enqueue(converted.pcm)?
 }
 
-pub layer AudioQueue: Duplex needs { Hardware } {
-    fn start_voice() -> bool { Hardware.duplex_open(1) == 0 }
+priv fn release_controller(move d: std.sync.Mutex<Controller>) needs { Hardware, std.sys.Signals } {
+    release_device(std.sync.Mutex.into_inner(move d))
+}
+
+pub layer AudioQueue: Duplex needs { Hardware, std.Unsafe, std.sys.Signals } {
+    let d: std.sync.Mutex<Controller> = std.sync.Mutex.new(Controller {})
+    defer release_controller(move d)
+    fn start_voice() -> bool { d.with { mut state => start_device(mut state, true, true) == 0 } }
     fn start() fails { services.Failure } {
-        let code = Hardware.duplex_open(0)
+        let code = d.with { mut state => start_device(mut state, false, true) }
         if code != 0 { fail services.Failure { reason: "cannot open macOS audio devices ($code), check microphone permission" } }
     }
     fn capture_frame() -> Option<frames.Audio> fails { services.Failure } {
         let pcm = Vec.filled<u8>(960, 0)
-        let code = Hardware.duplex_read(mut pcm.items.slice_mut(0, 960))
+        let code = d.with { mut state => read_device(state, mut pcm.items.slice_mut(0, 960)) }
         if code == 0 { return .None }
         if code == 2 { return .Some(frames.Audio { pcm, rate: 24000 }) }
         if code != 1 { fail services.Failure { reason: "microphone capture failed ($code)" } }
         .Some(frames.Audio { pcm: pcm.slice(0, 640) })
     }
     fn enqueue(data: [u8]) -> bool fails { services.Failure } {
-        let code = Hardware.duplex_write(data)
+        let code = d.with { mut state => submit_audio(mut state, data) }
         if code < 0 { fail services.Failure { reason: "speaker submission failed ($code)" } }
         code == 1
     }
-    fn queued_bytes() -> u64 { Hardware.duplex_queued() }
+    fn queued_bytes() -> u64 { d.with { mut state => queued(state) } }
     fn playing() -> bool fails { services.Failure } {
-        let code = Hardware.duplex_pending()
+        let code = d.with { mut state => if failed(state) { -1i32 } else if queued(state) != 0 { 1i32 } else { 0i32 } }
         if code < 0 { fail services.Failure { reason: "speaker queue unavailable" } }
         code != 0
     }
     fn discard() fails { services.Failure } {
-        if Hardware.duplex_interrupt() != 0 { fail services.Failure { reason: "cannot reset speaker queue" } }
+        let code = d.with { mut state => discard_audio(mut state) }
+        if code != 0 { fail services.Failure { reason: "cannot reset speaker queue" } }
     }
-    fn stop_requested() -> bool { Hardware.duplex_stopping() != 0 }
-    fn finish() { Hardware.duplex_close() }
+    fn stop_requested() -> bool {
+        d.with { mut state =>
+            if state.watcher is .Some(w) { (std.sys.Signals.try_recv(w) ?? .Some(.Int)).is_some() }
+            else { false }
+        }
+    }
+    fn finish() { d.with { mut state => shutdown(mut state) } }
 }
 
 /// One capture tick advances 20 ms of simulated speaker time.

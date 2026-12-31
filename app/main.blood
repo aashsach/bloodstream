@@ -33,7 +33,7 @@ priv fn demo() needs { std.tasks.Tasks, std.sys.Stdio, services.STTService, serv
 }
 
 pub fn main() fails { std.sys.IoError, services.Failure } {
-    provide { std.sys.Host, local.Silero } {
+    provide { std.sys.Host, std.Unsafe, local.Silero.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
         let args = std.os.args()
         let mode = if args.is_empty() { "demo" } else { args[0].clone() }
         if args.contains("--simulate") && mode != "local-mock" && mode != "local-transcribe" && mode != "local-realtime" {
@@ -65,6 +65,8 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
             fail services.Failure { reason: "invalid server configuration" }
         }
         let config = websocket.Config { token, persistent, external, capacity, port, echo: mode == "echo", protobuf: args.contains("--protobuf") }
+        // Provider configuration restricts cleartext to local fixtures.
+        let buffered = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         let stream = mode == "stream-openai" || mode == "stream-mock" || mode == "local-openai" || mode == "local-mock"
         let booking_flow = args.contains("--booking")
         if booking_flow && !stream { fail services.Failure { reason: "--booking requires a streaming mode" } }
@@ -77,7 +79,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     }
                 } else {
                     let c = provider(false, mode == "local-flow")?
-                    provide { openai.Curl, openai.FlowChat(c.clone()) } {
+                    provide { std.tasks.PoolTasks, http.Client.Reactor(buffered), openai.FlowChat(c.clone()) } {
                         if mode == "local-flow" {
                             provide { openai.Speech(c.clone()), openai.Voice(c.clone()), local.Hardware, local.DefaultDevice } {
                                 booking.microphone()?
@@ -101,7 +103,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
             }
             let audio_mode: realtime.AudioMode = if args.contains("--half-duplex") { .HalfDuplex }
                 else if args.contains("--headphones") { .Headphones } else { .Voice }
-            provide { realtime.Socket, local.Hardware, local.AudioQueue } {
+            provide { local.Hardware, local.AudioQueue } {
                 realtime.run(realtime.Options { detector, mode: audio_mode, transcribe: mode == "local-transcribe", simulate: args.contains("--simulate") })?
             }
         } else if stream {
@@ -120,7 +122,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                 fail services.Failure { reason: "invalid VAD settings" }
             }
             let vad = audio.Vad.new(threshold, silence)
-            provide { openai.Curl, std.tasks.PoolTasks } {
+            provide { openai.Transport.Live, std.tasks.PoolTasks } {
                 if mode.starts_with("local-") {
                     let session = streaming.open(options, 1)?
                     defer streaming.Session.release(move session)
@@ -141,17 +143,19 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                                 std.sys.Stdio.eprintln(reason)
                                 fail services.Failure { reason }
                             },
+                            _ => ?,
                         }
                     }
                 } else {
-                    provide { websocket.CurlEvents } {
-                        websocket.serve_stream(config, options, vad, args.contains("--vad"))?
-                    }
+                    websocket.serve_stream(config, options, vad, args.contains("--vad"))?
                 }
             }
         } else if mode == "openai" {
             let c = provider(false)?
-            provide { openai.Curl, openai.Speech(c.clone()), openai.Chat(c.clone()), openai.Voice(c.clone()) } {
+            provide {
+                std.tasks.PoolTasks, http.Client.Reactor(buffered),
+                openai.Speech(c.clone()), openai.Chat(c.clone()), openai.Voice(c.clone())
+            } {
                 websocket.serve(config)?
             }
         } else {

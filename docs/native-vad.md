@@ -47,8 +47,8 @@ The fixture synthesizes a vowel with changing pitch, appends silence, verifies r
 ```sh
 root="${BLOODSTREAM_SILERO_DIR:-$HOME/.local/share/bloodstream/silero-0.4.0}"
 work=$(mktemp -d)
-cc -std=c11 -Wall -Wextra -Werror app/transports/local/silero_test.c -ldl -lm -o "$work/check-vad"
-"$work/check-vad" "$root" --pcm > "$work/vowel.pcm"
+BLOOD_NO_VERDICT_CACHE=1 BLOODSTREAM_TEST_SILERO_DIR="$root" \
+  BLOODSTREAM_TEST_SILERO_PCM="$work/vowel.pcm" blood test -k 'Silero vowel'
 ./bloodstream local-mock --simulate --silero < "$work/vowel.pcm"
 ```
 

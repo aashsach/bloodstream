@@ -7,13 +7,13 @@ priv fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } f
     }
 }
 
-priv fn release_client(move c: Client) needs { openai.Curl } {
+priv fn release_client(move c: Client) needs { openai.Transport } {
     let Client { session, .. } = move c
     streaming.Session.release(move session)
 }
 
 pub fn serve_stream(config: Config, options: streaming.Options, vad: audio.Vad, auto: bool)
-    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, CurlEvents }
+    needs { openai.Transport, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Random, tls.Tls }
     fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
@@ -24,6 +24,12 @@ pub fn serve_stream(config: Config, options: streaming.Options, vad: audio.Vad, 
     defer std.sync.Channel.release(move jobs)
     defer std.sync.Channel.release(move results)
     scope {
+        let network = fork {
+            if !options.scripted {
+                provide { http.DnsLookup, http.HostLookup.Cached(30000000000) } { openai.network(waker)? }
+            }
+        }
+        defer std.tasks.Task.cancel(move network)
         let worker = fork {
             provide { booking.Handlers } { streaming.worker(jobs, results, waker) }
         }
@@ -35,7 +41,7 @@ pub fn serve_stream(config: Config, options: streaming.Options, vad: audio.Vad, 
 }
 
 priv fn incoming_session(options: streaming.Options, id: u64) -> streaming.Session
-    needs { std.sys.Clock, openai.Curl } fails { services.Failure } {
+    needs { std.sys.Clock, openai.Transport } fails { services.Failure } {
     let s = streaming.open(options, id)?
     errdefer streaming.Session.release(move s)
     s.life.arm("socket", std.sys.Clock.now(), 5000000000)?
@@ -44,7 +50,7 @@ priv fn incoming_session(options: streaming.Options, id: u64) -> streaming.Sessi
 
 priv fn dispatch(config: Config, options: streaming.Options, vad: audio.Vad, auto: bool,
     jobs: std.sync.Channel<streaming.ToolJob>, results: std.sync.Channel<streaming.ToolEvent>, mut poll: std.sys.Poller)
-    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Poll, CurlEvents }
+    needs { openai.Transport, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError } {
     let host = if config.external { 0u32 } else { 0x7f000001u32 }
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: host }, port: config.port }
@@ -62,12 +68,11 @@ priv fn dispatch(config: Config, options: streaming.Options, vad: audio.Vad, aut
     let rejecting = 0u64
     let paused = false
     let index = Index {}
-    let providers = Providers {}
     let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
     let ready = Vec.with_capacity<u64>(capacity)
     let reads = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, reads)?
-    defer CurlEvents.owner(0)
+    defer openai.Transport.owner(0)
     while !std.tasks.scope_cancelled() {
         let _ = std.sys.Poll.wait_timers(mut poll, mut index.timers, mut events, .None)?
         let listening = false
@@ -77,6 +82,9 @@ priv fn dispatch(config: Config, options: streaming.Options, vad: audio.Vad, aut
             let token = event.token
             if token.raw == 0 { listening = true; continue }
             if token == std.sys.WAKE_TOKEN {
+                for id in openai.Transport.ready() {
+                    if index.slots.lookup(id) is .Some(i) { enqueue(mut clients[i], mut ready) }
+                }
                 // Wake signals coalesce. Every client has at most one outstanding job.
                 while results.try_recv() is .Ok(result) {
                     let .Some(i) = index.slots.lookup(result.ticket.session) else { continue }
@@ -93,14 +101,13 @@ priv fn dispatch(config: Config, options: streaming.Options, vad: audio.Vad, aut
                 }
                 continue
             }
-            let id = if token.raw >= PROVIDER { provider_signal(providers, event) } else { token.raw }
+            let id = token.raw
             if index.slots.lookup(id) is .Some(slot) { enqueue(mut clients[slot], mut ready) }
         }
-        if !options.scripted { sync_providers(mut providers, mut poll)? }
         for id in ready {
             let .Some(i) = index.slots.lookup(id) else { continue }
             clients[i].queued = false
-            if !options.scripted { CurlEvents.owner(id) }
+            if !options.scripted { openai.Transport.owner(id) }
             let keep = try { pump(mut clients[i], sockets.view_linear()[i], config, auto)? }
                 catch { std.sys.IoError { .. } | services.Failure { .. } => false }
             if keep && clients[i].session.turn.job.is_some() {
@@ -129,7 +136,6 @@ priv fn dispatch(config: Config, options: streaming.Options, vad: audio.Vad, aut
                     paused = false
                 }
             }
-            if !options.scripted { sync_providers(mut providers, mut poll)? }
             if !keep && !config.persistent { return }
         }
         if !listening { continue }

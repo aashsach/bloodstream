@@ -1,0 +1,144 @@
+namespace realtime
+
+// Each connection belongs to one attempt. Only the --simulate loopback fixture
+// can use cleartext. The real service always negotiates TLS before any API key
+// or WebSocket data leaves the process.
+priv enum Peer { Fixture(std.os.Fd), Secure(tls.io.Stream) }
+
+priv fn close_peer(move s: Peer) needs { std.sys.Net, tls.Tls } {
+    match move s {
+        .Fixture(fd) => std.sys.Net.close(move fd) ?? (),
+        .Secure(stream) => stream.close(),
+    }
+}
+
+priv fn wait_ready(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, write: bool, deadline: u64) -> bool
+    needs { std.sys.Clock, std.sys.Poll } {
+    let token = std.sys.Token { raw: 1 }
+    let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+    try { std.sys.Poll.register_fd(mut poll, fd, token, interest)? } catch { std.sys.IoError { .. } => { return false } }
+    defer { std.sys.Poll.deregister_fd(mut poll, fd) ?? () }
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    now < deadline && (std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now)) ?? 0) > 0
+}
+
+priv fn dial(mut poll: std.sys.Poller, addr: std.sys.SocketAddr, deadline: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = try { std.sys.Net.connect_start(addr)? } catch { std.sys.IoError { .. } => { return .None } }
+    match move start {
+        .Connected(fd) => .Some(fd),
+        .InProgress(fd) => {
+            if wait_ready(mut poll, fd.borrow(), true, deadline) {
+                if (try std.sys.Net.connect_finish(fd)) is .Ok(_) { return .Some(fd) }
+            }
+            std.sys.Net.close(move fd) ?? ()
+            .None
+        },
+    }
+}
+
+priv fn tls_failure() -> services.Failure {
+    services.Failure { reason: "Realtime server TLS verification failed" }
+}
+
+priv fn secure(mut poll: std.sys.Poller, move initial: tls.io.Handshake, deadline: u64) -> Option<Peer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { services.Failure } {
+    loop (hs: tls.io.Handshake = initial) {
+        if std.sys.Clock.now() >= deadline { hs.close(); return .None }
+        let progress = try { hs.advance()? } catch {
+            tls.Error.Io { .. } | tls.Error.Truncated { .. } => { return .None },
+            _ => fail tls_failure(),
+        }
+        match move progress {
+            .Open(stream) => { return .Some(.Secure(stream)) },
+            .Waiting(next) => {
+                if !wait_ready(mut poll, next.borrow_fd(), next.wants_write(), deadline) {
+                    next.close()
+                    return .None
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn connect(port: u16) -> Option<Peer>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { services.Failure } {
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { return .None } }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let deadline = std.sys.Clock.now() + 8000000000
+    if port != 0 {
+        let .Some(fd) = dial(mut poll, std.sys.SocketAddr.localhost(port), deadline) else { return .None }
+        return .Some(.Fixture(fd))
+    }
+    let host = "api.openai.com"
+    let roots = tls.TrustStore.system() ?? fail tls_failure()
+    if roots.len() == 0 { fail tls_failure() }
+    let addresses = std.sys.Dns.resolve(host) ?? []
+    let bytes = std.sys.Random.bytes(32) ?? []
+    if bytes.len() != 32 { fail services.Failure { reason: "Realtime TLS randomness unavailable" } }
+    let seed = tls.array32(bytes)
+    for i in 0..addresses.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let addr = try { std.sys.SocketAddr.parse_ip(addresses[i], 443)? } catch { std.Malformed { .. } => { continue } }
+        // Share the dial budget across IPv4 and IPv6 addresses.
+        let end = now + (deadline - now) / (addresses.len() - i)
+        let .Some(fd) = dial(mut poll, addr, end) else { continue }
+        let config = tls.ClientConfig {
+            server_name: .Dns { name: host }, roots, alpn: ["http/1.1"]
+        }
+        let hs = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall()) ?? fail tls_failure()
+        return secure(mut poll, move hs, deadline)?
+    }
+    .None
+}
+
+// Both paths perform at most one application write or read. A blocked
+// descriptor yields to capture and playback without replaying accepted data.
+priv fn send(mut s: Peer, data: [u8]) -> Option<u64> needs { std.sys.Net, tls.Tls } {
+    let current = move s
+    match move current {
+        .Fixture(fd) => {
+            let result = try std.sys.Net.send_vectored2(fd, data, "")
+            s = .Fixture(fd)
+            match result {
+                .Ok(n) => .Some(n),
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Some(0),
+                _ => .None,
+            }
+        },
+        .Secure(stream) => {
+            let (next, flow) = stream.write(data)
+            s = .Secure(next)
+            match flow { .Moved(n) => .Some(n), .Blocked => .Some(0), _ => .None }
+        },
+    }
+}
+
+priv fn receive(mut s: Peer, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, tls.Tls } {
+    buf.clear()
+    let current = move s
+    match move current {
+        .Fixture(fd) => {
+            let result = try std.sys.Net.recv_upto(fd, mut buf, 16384)
+            s = .Fixture(fd)
+            match result {
+                .Ok(n) => n > 0,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => true,
+                _ => false,
+            }
+        },
+        .Secure(stream) => {
+            let (next, flow) = stream.read(mut buf)
+            s = .Secure(next)
+            flow is .Moved(_) | .Blocked
+        },
+    }
+}
+
+priv fn pending(s: Peer) -> bool {
+    match s { .Secure(stream) => stream.wants_write(), _ => false }
+}

@@ -1,6 +1,6 @@
 # Unified agent runtime
 
-Use the streaming server to host ordinary voice conversations and booking agents together. A session owns its model state, provider handles, audio buffers and deadlines. Calls can overlap. Each session applies changes in order.
+Use the streaming server to host ordinary voice conversations and booking agents together. A session owns its model state, provider request IDs, audio buffers and deadlines. Calls can overlap. Each session applies changes in order.
 
 ```sh
 ./bloodstream stream-mock --serve
@@ -52,15 +52,17 @@ See the [lifecycle tests](../core/runtime/agent_tests.blood) for admission, canc
 The WebSocket server uses Blood's standard library. `std.sys.Poll.Live` listens through kqueue on macOS and epoll on Linux. `std.sys.Poll.wait_timers` blocks until a socket becomes ready, a worker signals the queue or the earliest deadline expires. When all sessions are idle, the dispatcher can sleep until the next event.
 
 - A readable socket wakes its session. The [client driver](../app/transports/websocket/stream.blood) checks input before advancing provider work. Write notifications stay enabled only while bytes are queued.
-- Each client contributes one deadline to `std.sys.TimerHeap`. It covers handshake and idle timeouts, the turn budget, playback pacing, stalled writes and provider timers. After a client disconnects, the last client can move into its slot. The scheduler moves that client's deadline and keeps its session ID stable.
+- Each client contributes one deadline to `std.sys.TimerHeap`. It covers handshake and idle timeouts, the turn budget, playback pacing and stalled writes. After a client disconnects, the last client can move into its slot. The scheduler moves that client's deadline and keeps its session ID stable.
 - A worker returns a tool result through a bounded channel and calls `std.sys.Waker.wake()`. Multiple completions can share one wakeup. The dispatcher drains the channel and schedules each affected session once.
-- The [libcurl adapter](../app/services/openai/post.c) reports socket interests and timer changes to [Blood](../app/transports/websocket/providers.blood). The owning thread drives the native request with `curl_multi_socket_action`. A full playback queue suspends speech consumption until playback frees space. The worker never takes ownership of native handles.
+- The [HTTP worker](../app/services/openai/reactor.blood) owns the outbound HTTP/1.1 reactor. It wakes the dispatcher when response bytes, a completion or a failure arrive. The dispatcher returns a read command only after it consumes the previous chunk. Incoming interruptions retire the request ID, so late results cannot enter the next turn.
 
 The ready queue holds session IDs. Each client gets up to eight steps per pass. Buffered work remaining at that point gets an immediate deadline so other clients have a chance to run first. Each reply has a fresh playback clock.
 
 ### Library choices
 
-Blood 0.0.28 supplies the OS bindings, deadline heap and wake channel. Bloodstream supplies the connection state, turn rules and routing of ready events. The bundled `http.Client.Reactor` manages its own HTTP connections and poller. This dispatcher needs to wait on incoming WebSockets and the sockets of existing libcurl requests together. It uses `std.sys.Poll` directly so both share one queue. No additional native polling library is required.
+Blood 0.0.28 supplies both pollers. The WebSocket dispatcher waits for clients, timers and worker notifications. The HTTP worker drives `http.ClientReactorCore` on its own thread. [The mailbox](../app/services/openai/transport.blood) passes IDs between them. It limits queued uploads to 64 MiB and bounds the number of pending commands that can admit new uploads. Each request can hold one unread response chunk of up to 1,920 bytes in the mailbox. A slow consumer therefore pauses its own HTTP reads.
+
+The worker caches DNS answers for 30 seconds and shares system trust roots across secure requests. A DNS cache miss uses the synchronous system resolver on the HTTP worker, so it can delay other provider requests. The dispatcher continues to process incoming audio, playback and interrupts. Buffered calls use `http.Client.Reactor`. Both paths use the AWS-LC backend for TLS 1.3.
 
 Inspect the implementations in your installed toolchain with these commands.
 

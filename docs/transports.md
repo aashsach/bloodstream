@@ -6,7 +6,7 @@ The optional Python bridges send mono PCM16 in 20 ms frames at 16 kHz to the nat
 
 ## Browser playground
 
-Run this from the repo root with Blood, a C toolchain, libcurl and uv installed. The launcher builds a missing executable. After editing the native source, rebuild with `blood build --release`.
+Run this from the repo root with Blood, a C toolchain and uv installed. The launcher builds a missing executable. After editing the native source, rebuild with `blood build --release`.
 
 ```sh
 uv run --project bridges --locked --extra webrtc python -m bridges playground

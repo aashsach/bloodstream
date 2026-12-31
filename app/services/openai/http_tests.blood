@@ -1,0 +1,85 @@
+namespace openai
+
+test "multipart transcription preserves binary WAV bytes and only streams on demand" {
+    provide { std.sys.Random.Fixed } {
+        let r = recognize(Config { key: "fixture", stt: "tiny" }, frames.Audio { pcm: [0, 255] })?
+        for stream in [false, true] {
+            let req = http_request(r, stream)?
+            assert req.method == .Post && req.url.ends_with("/audio/transcriptions")
+            assert req.headers.get("Authorization") == .Some("Bearer fixture")
+            assert req.max_response_bytes == 1048576
+            assert req.timeout.connect_ms == 10000 && req.timeout.total_ms == 60000
+            let .Some(mime) = req.headers.get("Content-Type") else { assert false; return }
+            assert mime.starts_with("multipart/form-data; boundary=")
+            let boundary = std.text.split_once(mime, "boundary=")?.after
+            assert !boundary.is_empty()
+            let .Bytes { data } = req.body else { assert false; return }
+            let suffix = std.bytes.of_str("\r\n--$boundary--\r\n")
+            let last = data.len() - suffix.len()
+            let first = last - r.body.len()
+            assert std.bytes.eq(data[last..], suffix)
+            assert std.bytes.eq(data[first..last], r.body)
+            let preamble = std.text.from_utf8_slice(data[..first])?
+            assert preamble.contains("name=\"model\"\r\n\r\ntiny\r\n")
+            assert preamble.contains("name=\"stream\"\r\n\r\ntrue\r\n") == stream
+            assert preamble.contains("name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+        }
+    }
+}
+
+test "HTTP routing preserves provider authentication and raw audio formats" {
+    provide { std.sys.Random.Fixed } {
+        let endpoint = Endpoint { base: "https://example.com", key: "fixture", model: "m", voice: "v" }
+        let c = Config { key: "chat", input: .Deepgram(endpoint.clone()), output: .ElevenLabs(endpoint.clone()) }
+        let wav = http_request(recognize(c, frames.Audio { pcm: [0, 0] })?, true)?
+        assert wav.headers.get("Content-Type") == .Some("audio/wav")
+        assert wav.headers.get("Authorization") == .Some("Token fixture")
+        let speech = http_request(synthesize(c, "speech")?, false)?
+        assert speech.headers.get("xi-api-key") == .Some("fixture")
+        assert !speech.headers.contains("Authorization") && speech.max_response_bytes == 8388608
+        c.output = .Cartesia(endpoint)
+        let cartesia = http_request(synthesize(c, "speech")?, true)?
+        assert cartesia.headers.get("Cartesia-Version") == .Some("2026-08-14")
+        assert cartesia.headers.get("Authorization") == .Some("Bearer fixture")
+        assert cartesia.headers.get("Content-Type") == .Some("application/json")
+        assert !cartesia.headers.contains("xi-api-key")
+    }
+}
+
+test "speech accepts untyped PCM and recognized MIME types only" {
+    let headers = http.ClientHeaders.new()
+    assert speech_content_ok(headers)
+    for mime in ["audio/PCM; rate=24000", "Application/Octet-Stream", "audio/pcm ; param=value"] {
+        headers.set("content-type", mime)?
+        assert speech_content_ok(headers)
+    }
+    for mime in ["audio/pcmX", "application/json", "text/html", "audio/mpeg"] {
+        headers.set("content-type", mime)?
+        assert !speech_content_ok(headers)
+    }
+    headers.set_bytes("content-type", [255])?
+    assert !speech_content_ok(headers)
+}
+
+priv fn buffered_failure(move reply: http.StubReply, attempts: u64) -> str fails { services.Failure } {
+    let config = http.ClientStubConfig { default_reply: .Some(reply) }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(config) } {
+        let r = synthesize(Config { key: "fixture" }, "hi")?
+        let message = try { let _ = post(r)?; "" } catch { services.Failure { reason } => reason }
+        assert http.ClientStubCtrl.request_count() == attempts
+        assert http.ClientStubCtrl.open_body_count() == 0
+        assert std.sys.Clock.Test.reading() == (attempts - 1) * 200000000
+        message
+    }
+}
+
+test "only DNS and connect errors during open receive one delayed retry" {
+    assert buffered_failure(.Err { kind: .Connect { detail: "private" } }, 2)? == "provider request failed (-7)"
+    assert buffered_failure(.Err { kind: .Dns { host: "private", detail: "secret" } }, 2)? == "provider request failed (-6)"
+    assert buffered_failure(.Err { kind: .Timeout { phase: .Connect } }, 1)? == "provider timeout"
+    assert buffered_failure(.Err { kind: .Transport { detail: "private" } }, 1)? == "provider request failed (-1)"
+    assert buffered_failure(.Ok { status: 429 }, 1)? == "rate limited"
+    assert buffered_failure(.Ok { status: 401 }, 1)? == "authentication failed"
+    let partial = http.StubReply.BodyErr { prefix: [0, 0], kind: .Connect { detail: "late disconnect" } }
+    assert buffered_failure(partial, 1)? == "provider request failed (-7)"
+}

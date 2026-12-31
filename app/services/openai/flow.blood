@@ -98,7 +98,7 @@ priv fn flow_reply(data: [u8]) -> flows.Reply fails { services.Failure } {
     fail services.Failure { reason: "expected complete text or one function call" }
 }
 
-pub layer FlowChat(move c: Config): flows.Model needs { Curl } {
+pub layer FlowChat(move c: Config): flows.Model needs { http.Client, std.sys.Random, std.sys.Clock } {
     fn complete(request: flows.Request) -> flows.Reply fails { services.Failure } {
         let body = flow_body(c.llm, request)?
         flow_reply(post(standard(c, "/chat/completions", body, "", JSON)?)?)?

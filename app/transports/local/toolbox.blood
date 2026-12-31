@@ -1,0 +1,73 @@
+namespace local
+
+// AudioToolbox.h (64-bit Darwin). Handles and callback contexts are pointer
+// words. The SDK owns every AudioQueueBufferRef for the lifetime of its queue.
+@repr(C) @derive(Copy)
+priv struct StreamFormat {
+    rate: f64
+    format: u32 = 0x6c70636d // 'lpcm'
+    flags: u32 = 12          // signed integer | packed
+    packet_bytes: u32 = 2
+    packet_frames: u32 = 1
+    frame_bytes: u32 = 2
+    channels: u32 = 1
+    bits: u32 = 16
+    reserved: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct VoiceDescription {
+    kind: u32 = 0x61756f75         // 'auou'
+    subtype: u32 = 0x7670696f      // 'vpio'
+    manufacturer: u32 = 0x6170706c // 'appl'
+    flags: u32 = 0
+    mask: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct RenderCallback {
+    fn_ptr: std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
+    ctx: u64
+}
+
+// AudioBufferList with a single mono AudioBuffer.
+@repr(C) @derive(Copy)
+priv struct MonoBuffer {
+    count: u32 = 1
+    padding: u32 = 0
+    channels: u32 = 1
+    bytes: u32
+    data: u64 = 0
+}
+
+@target(os: "macos")
+priv extern service Toolbox {
+    @c_symbol("bloodstream_mic") fn microphone() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64) -> ()>
+    @c_symbol("bloodstream_speaker") fn speaker() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("bloodstream_drain") fn drain() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("bloodstream_voice_input") fn voice_input() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
+    @c_symbol("bloodstream_voice_output") fn voice_output() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
+
+    fn input(fmt: StreamFormat, callback: std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64) -> ()>,
+        ctx: u64, run_loop: u64, mode: u64, flags: u32, mut queue: u64) -> i32 = "AudioQueueNewInput"
+    fn output(fmt: StreamFormat, callback: std.ffi.CFn<fn(u64, u64, u64) -> ()>,
+        ctx: u64, run_loop: u64, mode: u64, flags: u32, mut queue: u64) -> i32 = "AudioQueueNewOutput"
+    fn buffer(queue: u64, capacity: u32, mut buffer: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn enqueue(queue: u64, buffer: u64, count: u32, packets: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn start(queue: u64, time: u64) -> i32 = "AudioQueueStart"
+    fn stop(queue: u64, immediate: u8) -> i32 = "AudioQueueStop"
+    fn get(queue: u64, id: u32, mut value: u32, mut size: u32) -> i32 = "AudioQueueGetProperty"
+    fn dispose(queue: u64, immediate: u8) -> i32 = "AudioQueueDispose"
+
+    fn component(previous: u64, description: VoiceDescription) -> u64 = "AudioComponentFindNext"
+    fn instance(component: u64, mut unit: u64) -> i32 = "AudioComponentInstanceNew"
+    fn dispose_unit(unit: u64) -> i32 = "AudioComponentInstanceDispose"
+    fn flag(unit: u64, id: u32, scope_id: u32, bus: u32, mut value: u32, size: u32) -> i32 = "AudioUnitSetProperty"
+    fn format(unit: u64, id: u32, scope_id: u32, bus: u32, fmt: StreamFormat, size: u32) -> i32 = "AudioUnitSetProperty"
+    fn callback(unit: u64, id: u32, scope_id: u32, bus: u32, cb: RenderCallback, size: u32) -> i32 = "AudioUnitSetProperty"
+    fn initialize(unit: u64) -> i32 = "AudioUnitInitialize"
+    fn uninitialize(unit: u64) -> i32 = "AudioUnitUninitialize"
+    fn render(unit: u64, flags: u64, stamp: u64, bus: u32, frames: u32, mut list: MonoBuffer) -> i32 = "AudioUnitRender"
+    fn start_unit(unit: u64) -> i32 = "AudioOutputUnitStart"
+    fn stop_unit(unit: u64) -> i32 = "AudioOutputUnitStop"
+}

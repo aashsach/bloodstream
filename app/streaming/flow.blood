@@ -29,7 +29,7 @@ priv fn complete(mut life: runtime.Agent, mut task: Option<runtime.Ticket>) fail
     task = .None
 }
 
-priv fn request_model(mut s: Session, request: flows.Request) needs { openai.Curl } fails { services.Failure } {
+priv fn request_model(mut s: Session, request: flows.Request) needs { openai.Transport } fails { services.Failure } {
     s.turn.model_task = .Some(s.life.schedule(.Model)?)
     if !s.scripted { s.chat.flow(s.config, request)? }
 }
@@ -62,7 +62,7 @@ priv fn accept_reply(mut s: Session, reply: flows.Reply)
 // The WebSocket dispatcher takes pending jobs for its bounded workers.
 // The local driver has only in-memory booking handlers and can run one
 // between microphone polls.
-priv fn advance_flow(mut s: Session) needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+priv fn advance_flow(mut s: Session) needs { openai.Transport, std.sys.Clock } fails { services.Failure } {
     provide { booking.Handlers, booking.Script } {
         if s.turn.awaiting_tool {
             let .Some(job) = std.mem.replace(mut s.turn.job, .None) else { return }

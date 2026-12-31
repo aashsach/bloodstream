@@ -1,14 +1,5 @@
 namespace local
 
-/// One native model per local controller thread. Microphone capture and
-/// inference run on separate threads, just like the ordinary energy gate.
-pub extern service Silero {
-    fn open(root: [u8]) -> i32 = "bloodstream_silero_open"
-    fn score(data: [u8]) -> i32 = "bloodstream_silero_score"
-    fn reset() = "bloodstream_silero_reset"
-    fn close() = "bloodstream_silero_close"
-}
-
 @derive(Copy)
 pub enum Detector { Energy, Silero(u64) }
 

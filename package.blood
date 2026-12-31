@@ -5,21 +5,26 @@ Package {
     src: "app"
     ffi: Ffi {
         symbols: [
-            "bloodstream_rt_connect", "bloodstream_rt_send", "bloodstream_rt_receive", "bloodstream_rt_close",
-            "bloodstream_post", "bloodstream_begin", "bloodstream_poll", "bloodstream_cancel",
-            "bloodstream_curl_owner", "bloodstream_curl_ready", "bloodstream_curl_change", "bloodstream_curl_wait",
-            "bloodstream_silero_open", "bloodstream_silero_score", "bloodstream_silero_reset", "bloodstream_silero_close",
-            "bloodstream_record", "bloodstream_play",
-            "bloodstream_duplex_open", "bloodstream_duplex_read", "bloodstream_duplex_write",
-            "bloodstream_duplex_pending", "bloodstream_duplex_interrupt", "bloodstream_duplex_close",
-            "bloodstream_duplex_stopping", "bloodstream_duplex_queued"
+            "dlopen", "dlsym", "dlclose", "@indirect",
+            "calloc", "free", "memcpy", "memset", "__atomic_load_8", "__atomic_store_8",
+            "bloodstream_mic", "bloodstream_speaker", "bloodstream_drain",
+            "bloodstream_voice_input", "bloodstream_voice_output",
+            "AudioQueueNewInput", "AudioQueueNewOutput", "AudioQueueAllocateBuffer", "AudioQueueEnqueueBuffer",
+            "AudioQueueStart", "AudioQueueStop", "AudioQueueGetProperty", "AudioQueueDispose",
+            "AudioComponentFindNext", "AudioComponentInstanceNew", "AudioComponentInstanceDispose",
+            "AudioUnitSetProperty", "AudioUnitInitialize", "AudioUnitUninitialize", "AudioUnitRender",
+            "AudioOutputUnitStart", "AudioOutputUnitStop"
         ]
-        common: Link { c_sources: ["app/realtime/socket.c", "app/services/openai/post.c", "app/transports/local/device.c", "app/transports/local/silero.c"], libs: ["curl", "dl"] }
+        common: Link { libs: ["dl"] }
+        linux: Link { libs: ["atomic"] }
         macos: Link { frameworks: ["AudioToolbox"] }
     }
     deps: [
         Dep { name: "voicecore", source: .Path { path: "core" }, caps: [.Scheduler] }
         Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

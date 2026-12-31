@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libdigest-sha-perl
+        run: sudo apt-get update && sudo apt-get install -y libatomic1 libdigest-sha-perl
       - name: Install pinned Blood toolchain
         run: |
           sh ops/compiler.sh "$RUNNER_TEMP/compiler"
@@ -38,14 +38,21 @@ jobs:
           blood test
           blood build --release
           ./bloodstream demo
-          cc -std=c11 -pthread app/transports/local/ring_test.c -o "$RUNNER_TEMP/ring"
-          "$RUNNER_TEMP/ring"
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L ./bloodstream > "$RUNNER_TEMP/linked"
+          else
+            ldd ./bloodstream > "$RUNNER_TEMP/linked"
+          fi
+          if grep -i libcurl "$RUNNER_TEMP/linked"; then
+            echo "Unexpected libcurl runtime dependency"
+            exit 1
+          fi
       - if: matrix.target != 'linux-arm64'
         name: Verify native Silero on synthetic audio
         run: |
           sh ops/install-silero.sh "$RUNNER_TEMP/silero"
-          cc -std=c11 -Wall -Wextra -Werror app/transports/local/silero_test.c -ldl -lm -o "$RUNNER_TEMP/check-vad"
-          "$RUNNER_TEMP/check-vad" "$RUNNER_TEMP/silero" --pcm > "$RUNNER_TEMP/vowel.pcm"
+          BLOOD_NO_VERDICT_CACHE=1 BLOODSTREAM_TEST_SILERO_DIR="$RUNNER_TEMP/silero" \
+            BLOODSTREAM_TEST_SILERO_PCM="$RUNNER_TEMP/vowel.pcm" blood test -k 'Silero vowel'
           BLOODSTREAM_SILERO_DIR="$RUNNER_TEMP/silero" ./bloodstream local-mock --simulate --silero < "$RUNNER_TEMP/vowel.pcm" | grep -Fx 'completed=1'
       - name: Verify streaming, authentication and provider protocols
         run: |
@@ -68,6 +75,22 @@ jobs:
           uv run --project bridges --locked --extra webrtc --python 3.12 --with playwright python -m playwright install --with-deps chromium --only-shell
           bridges/interop/node_modules/.bin/playwright install chromium --only-shell
           uv run --project bridges --locked --extra webrtc --python 3.12 --with playwright python -B -m unittest -v bridges.test_playground bridges.test_browser bridges.test_browser_realtime
+      - if: matrix.target == 'linux-x86_64'
+        name: Verify standalone WebAssembly audio in Node and Chromium
+        run: |
+          sudo apt-get install -y lld
+          sh wasm/build.sh
+          node wasm/check.mjs --chromium
+          cd wasm
+          sha256sum bloodstream.wasm > bloodstream.wasm.sha256
+      - if: matrix.target == 'linux-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodstream-wasm
+          if-no-files-found: error
+          path: |
+            wasm/bloodstream.wasm
+            wasm/bloodstream.wasm.sha256
       - name: Package executable
         run: sh ops/package.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -104,9 +127,11 @@ jobs:
         run: |
           sha256sum -c ./*.sha256
           test "$(find . -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 3
-          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 3
+          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 4
+          test -s bloodstream.wasm
+          test -s bloodstream.wasm.sha256
           notes=(--generate-notes)
           if [[ -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
             notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Bloodstream $GITHUB_REF_NAME" "${notes[@]}" ./*.tar.gz ./*.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Bloodstream $GITHUB_REF_NAME" "${notes[@]}" ./*.tar.gz ./bloodstream.wasm ./*.sha256

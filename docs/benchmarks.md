@@ -191,7 +191,7 @@ The reference uses Pipecat's `SingleClientWebsocketServerTransport`, `PipelineWo
 
 ### Reproduce the original baseline
 
-Run from the current repository root with Blood, Git, uv and a C toolchain with libcurl installed. The following creates an isolated copy of each measured revision. The first setup requires network access. The benchmark itself only needs loopback and uses no API keys.
+Run from the current repository root with Blood, Git, uv and a C toolchain. Install libcurl headers to build the historical revision below. The following creates an isolated copy of each measured revision. The first setup requires network access. The benchmark itself only needs loopback and uses no API keys.
 
 ```sh
 work=$(mktemp -d)

@@ -51,7 +51,7 @@ pub fn open(options: Options, id: u64) -> Session fails { services.Failure } {
     }
 }
 
-pub fn Session.release(move s: Session) needs { openai.Curl } {
+pub fn Session.release(move s: Session) needs { openai.Transport } {
     let Session { stt, chat, speech, life, .. } = move s
     life.close()
     openai.Stream.release(move stt)
@@ -90,7 +90,7 @@ pub struct Turn {
     bytes: u64 = 0
 }
 
-pub fn Session.reset(mut s: Session) needs { openai.Curl } {
+pub fn Session.reset(mut s: Session) needs { openai.Transport } {
     s.life.interrupt()
     s.stt.cancel()
     s.chat.cancel()
@@ -98,7 +98,7 @@ pub fn Session.reset(mut s: Session) needs { openai.Curl } {
     s.turn = Turn {}
 }
 
-pub fn Session.interrupt(mut s: Session) needs { openai.Curl } {
+pub fn Session.interrupt(mut s: Session) needs { openai.Transport } {
     if s.turn.active { s.interrupted += 1 }
     s.reset()
 }
@@ -173,7 +173,7 @@ priv fn boundary(pcm: [u8]) -> u64 {
 }
 
 priv fn Session.recognize(mut s: Session)
-    needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+    needs { openai.Transport, std.sys.Clock } fails { services.Failure } {
     if s.turn.recognizing {
         let event = s.stt.poll()?
         match event {
@@ -227,7 +227,7 @@ priv fn Session.recognize(mut s: Session)
     s.turn.generating = true
 }
 
-priv fn Session.generate(mut s: Session) needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+priv fn Session.generate(mut s: Session) needs { openai.Transport, std.sys.Clock } fails { services.Failure } {
     if s.flow.is_some() { return advance_flow(mut s)? }
     let event: openai.Event = if s.scripted {
         if s.turn.answer.is_empty() { .Delta("Hello from Bloodstream.") } else { .Done(s.turn.answer.clone()) }
@@ -248,7 +248,7 @@ priv fn Session.generate(mut s: Session) needs { openai.Curl, std.sys.Clock } fa
     }
 }
 
-priv fn Session.synthesize(mut s: Session) needs { openai.Curl } fails { services.Failure } {
+priv fn Session.synthesize(mut s: Session) needs { openai.Transport } fails { services.Failure } {
     // Bound the playback queue. While the speaker is full, chat and capture keep running.
     if s.turn.output.len() >= 9600 { return }
     if s.turn.synthesizing {
@@ -279,7 +279,7 @@ priv fn Session.synthesize(mut s: Session) needs { openai.Curl } fails { service
 }
 
 /// Each tick polls both workers so synthesis of phrase N overlaps generation of N+1.
-pub fn Session.tick(mut s: Session) needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+pub fn Session.tick(mut s: Session) needs { openai.Transport, std.sys.Clock } fails { services.Failure } {
     if !s.turn.active { return }
     if !s.life.current(s.turn.generation) { fail services.Failure { reason: "stale turn" } }
     if s.turn.submitted && s.life.expired("turn", std.sys.Clock.now()) {
@@ -293,7 +293,7 @@ pub fn Session.tick(mut s: Session) needs { openai.Curl, std.sys.Clock } fails {
 
 /// Delay before another tick can make progress without a socket or tool event.
 /// A full speech queue waits for playback to create space.
-pub fn Session.wait_ns(s: Session) -> u64 needs { openai.Curl } {
+pub fn Session.wait_ns(s: Session) -> u64 needs { openai.Transport } {
     if !s.turn.active || s.turn.finished || s.turn.awaiting_tool { return std.u64.MAX }
     if !s.turn.generating {
         if s.turn.recognizing { return s.stt.wait_ns() }
@@ -342,7 +342,7 @@ pub fn Session.metrics(s: Session, turn: u64) -> str needs { std.sys.Clock } {
 }
 
 /// Commit only after the transport has drained and the turn can no longer be interrupted.
-pub fn Session.commit(mut s: Session) -> str needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+pub fn Session.commit(mut s: Session) -> str needs { std.sys.Clock } fails { services.Failure } {
     assert s.drained()
     if s.flow.is_some() {
         commit_flow(mut s)?

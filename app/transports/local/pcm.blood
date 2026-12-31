@@ -1,0 +1,72 @@
+namespace local
+
+// Raw storage is stable for the lifetime of the AudioToolbox callbacks. These
+// are the compiler runtime's acquire/release primitives for aligned words in
+// that storage. std.sync.Atomic owns its value, so it cannot wrap an address.
+priv shareable extern service PcmMemory {
+    fn allocate(count: u64, size: u64) -> u64 = "calloc"
+    fn release(ptr: u64) = "free"
+    fn load(ptr: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn store(ptr: u64, value: u64, order: i32) = "__atomic_store_8"
+    fn copy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn put(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn get(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn zero(dst: u64, byte: i32, n: u64) -> u64 = "memset"
+}
+
+priv fn acquire(ptr: u64) -> u64 needs { PcmMemory } { PcmMemory.load(ptr, 2) }
+priv fn publish(ptr: u64, value: u64) needs { PcmMemory } { PcmMemory.store(ptr, value, 3) }
+
+priv const MIC_FRAME: u64 = 640
+priv const PLAY_FRAME: u64 = 960
+priv const CAPACITY: u64 = 48000
+priv const RING_BYTES: u64 = CAPACITY + 16
+
+// Single producer, single consumer. The first two aligned words are monotonic
+// byte positions. Publish only after copying both halves of a wrapped region.
+@derive(Copy)
+priv struct Ring { base: u64 }
+
+priv fn pcm_produced(r: Ring) -> u64 needs { PcmMemory } { acquire(r.base) }
+priv fn pcm_consumed(r: Ring) -> u64 needs { PcmMemory } { acquire(r.base + 8) }
+priv fn pcm_consume(r: Ring, pos: u64) needs { PcmMemory } { publish(r.base + 8, pos) }
+
+priv fn pcm_push(r: Ring, src: u64, n: u64, bytes: [u8] = []) -> bool needs { PcmMemory } {
+    let end = pcm_produced(r)
+    if n == 0 || n > CAPACITY - (end - pcm_consumed(r)) { return false }
+    let offset = end % CAPACITY
+    let first = std.num.min(n, CAPACITY - offset)
+    let dst = r.base + 16
+    if src != 0 {
+        let _head = PcmMemory.copy(dst + offset, src, first)
+        if n > first { let _tail = PcmMemory.copy(dst, src + first, n - first) }
+    } else {
+        if n != bytes.len() { return false }
+        let _head = PcmMemory.put(dst + offset, bytes, first)
+        if n > first { let _tail = PcmMemory.put(dst, bytes[first..], n - first) }
+    }
+    publish(r.base, end + n)
+    true
+}
+
+priv fn pcm_pop(r: Ring, dst: u64, limit: u64, full: bool) -> u64 needs { PcmMemory } {
+    let begin = pcm_consumed(r)
+    let n = std.num.min(limit, pcm_produced(r) - begin)
+    if n == 0 || (full && n < limit) { return 0 }
+    let offset = begin % CAPACITY
+    let first = std.num.min(n, CAPACITY - offset)
+    let src = r.base + 16
+    let _head = PcmMemory.copy(dst, src + offset, first)
+    if n > first { let _tail = PcmMemory.copy(dst + first, src, n - first) }
+    pcm_consume(r, begin + n)
+    n
+}
+
+// Only the render callback advances consumed. A discard marks the last byte
+// of the old reply, preserving any new audio written before the next render.
+priv fn pcm_render(r: Ring, discard: u64, dst: u64, n: u64) -> u64 needs { PcmMemory } {
+    if discard > pcm_consumed(r) { pcm_consume(r, discard) }
+    let used = pcm_pop(r, dst, n, false)
+    if used < n { let _silence = PcmMemory.zero(dst + used, 0, n - used) }
+    used
+}
