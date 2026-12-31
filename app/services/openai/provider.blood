@@ -1,0 +1,96 @@
+namespace openai
+
+pub extern service Curl {
+    fn begin(url: [u8], auth: [u8], body: [u8], model: [u8], format: u8) -> u64 = "bloodstream_begin"
+    fn poll(id: u64, mut output: [u8], mut used: u64) -> i32 = "bloodstream_poll"
+    fn cancel(id: u64) = "bloodstream_cancel"
+    fn post(url: [u8], auth: [u8], body: [u8], model: [u8], format: u8, mut output: [u8], mut used: u64) -> i32 = "bloodstream_post"
+}
+
+pub struct Config {
+    key: str
+    base: str = "https://api.openai.com/v1"
+    stt: str = "whisper-1"
+    llm: str = "gpt-4.1-mini"
+    tts: str = "gpt-4o-mini-tts"
+    voice: str = "alloy"
+    input: Recognition = .OpenAI
+    output: Synthesis = .OpenAI
+}
+
+priv fn status(code: i32) fails { services.Failure } {
+    if code >= 200 && code < 300 { return }
+    let reason = match code {
+        401 | 403 => "authentication failed",
+        429 => "rate limited",
+        -28 => "provider timeout",
+        -23 => "response too large",
+        -61 => "unexpected speech content type",
+        _ => "provider request failed ($code)",
+    }
+    fail services.Failure { reason }
+}
+
+priv fn allowed_base(base: str) -> bool {
+    if base.contains("@") || base.contains("#") || base.contains("?") ||
+        base.contains("\r") || base.contains("\n") || base.contains(" ") { return false }
+    if base.starts_with("https://") {
+        let parts = base.split("/")
+        return parts.len() >= 3 && !parts[2].is_empty()
+    }
+    let prefix = "http://127.0.0.1:"
+    if !base.starts_with(prefix) { return false }
+    let parts = base.split("/")
+    parts.len() >= 3 && (std.num.parse_u16(parts[2].replace("127.0.0.1:", "")) ?? 0) > 0
+}
+
+priv fn post(r: Request) -> Vec<u8> needs { Curl } fails { services.Failure } {
+    let size: u64 = if r.format >= PCM { 8388608 } else { 1048576 }
+    let buf = Vec.filled<u8>(size, 0)
+    let used: u64 = 0
+    let code = Curl.post(r.url, r.auth, r.body, r.model, r.format, mut buf.items.slice_mut(0, size), mut used)
+    status(code)?
+    buf.slice(0, used)
+}
+
+priv fn parse(data: [u8], chat: bool) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    if chat { return root.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? }
+    root.field("text")?.as_str()?
+}
+
+priv fn response(data: [u8], chat: bool) -> str fails { services.Failure } {
+    let text = parse(data, chat) ?? ""
+    if text.trim().is_empty() { fail services.Failure { reason: "empty or malformed provider response" } }
+    text
+}
+
+@derive(std.Json)
+priv struct ChatRequest { model: str, messages: Vec<services.Message> }
+@derive(std.Json)
+priv struct SpeechRequest { model: str, voice: str, input: str, response_format: str = "pcm" }
+
+pub layer Speech(move c: Config): services.STTService needs { Curl } {
+    fn transcribe(clip: frames.Audio) -> str fails { services.Failure } {
+        let data = post(recognize(c, clip)?)?
+        if c.input is .Deepgram(_) {
+            let text = transcript(data)?
+            if text.trim().is_empty() { fail services.Failure { reason: "empty transcript" } }
+            return text
+        }
+        response(data, false)?
+    }
+}
+pub layer Chat(move c: Config): services.LLMService needs { Curl } {
+    fn reply(history: Vec<services.Message>) -> str fails { services.Failure } {
+        let body = std.json.encode(ChatRequest { model: c.llm.clone(), messages: history.clone() })
+        response(post(standard(c, "/chat/completions", body, "", JSON)?)?, true)?
+    }
+}
+pub layer Voice(move c: Config): services.TTSService needs { Curl } {
+    fn speak(text: str) -> frames.Audio fails { services.Failure } {
+        let clip = frames.Audio { pcm: post(synthesize(c, text)?)?, rate: 24000 }
+        if !audio.valid(clip) { fail services.Failure { reason: "invalid speech response" } }
+        clip
+    }
+}

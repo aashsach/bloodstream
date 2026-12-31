@@ -1,0 +1,13 @@
+[project]
+name = "bloodstream-bridges"
+version = "0.1.0"
+requires-python = ">=3.11,<3.15"
+dependencies = ["websockets>=15,<18", "audioop-lts>=0.2.1; python_version >= '3.13'"]
+
+[project.optional-dependencies]
+webrtc = ["aiohttp>=3.11,<4", "aiortc>=1.13,<2"]
+livekit = ["livekit>=1,<2"]
+twilio = ["twilio>=9,<11"]
+
+[tool.uv]
+package = false

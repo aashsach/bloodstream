@@ -1,0 +1,41 @@
+namespace openai
+
+test "Deepgram parses one complete result at EOF and accepts a silent segment" {
+    let s = Stream { kind: .Deepgram }
+    let prefix = "{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\""
+    assert accept(mut s, prefix)? == .Pending
+    assert (eof(s) ?? .Pending) == .Pending
+    assert accept(mut s, "héllo\"}]}]}}")? == .Pending
+    assert eof(s)? == .Done("héllo")
+    assert transcript("${prefix}\"}]}]}}")? == ""
+    assert (transcript("{\"results\":{\"channels\":[]}}") ?? "rejected") == "rejected"
+}
+
+test "routing isolates credentials and encodes URL components" {
+    let e = Endpoint { base: "https://example.com", model: "nova&extra", voice: "a/b", key: "fixture" }
+    let c = Config { key: "chat", input: .Deepgram(e.clone()), output: .ElevenLabs(e) }
+    let r = recognize(c, frames.Audio { pcm: [0, 0] })?
+    assert r.url == "https://example.com/listen?model=nova%26extra&smart_format=true"
+    assert r.auth == "Authorization: Token fixture" && r.format == WAV
+    let t = synthesize(c, "Hi")?
+    assert t.url == "https://example.com/text-to-speech/a%2Fb/stream?output_format=pcm_24000"
+    assert t.auth == "xi-api-key: fixture" && t.format == ELEVENLABS
+    assert standard(c, "/chat/completions", "{}", "", JSON)?.auth == "Authorization: Bearer chat"
+}
+
+test "reject plaintext remote endpoints and injected headers" {
+    assert !allowed_base("https://")
+    assert !allowed_base("https://example.org@bad.example")
+    assert !allowed_base("https://example.org/v1?target=")
+    for e in [
+        Endpoint { base: "http://example.com", key: "key", model: "fixture" },
+        Endpoint { base: "https://example.com", key: "key\r\nextra: value", model: "fixture" },
+    ] {
+        let c = Config { key: "chat", output: .Cartesia(e.clone()) }
+        let rejected = try {
+            let _ = synthesize(c, "hi")?
+            false
+        } catch { services.Failure { .. } => true }
+        assert rejected
+    }
+}

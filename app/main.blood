@@ -1,0 +1,104 @@
+namespace bloodstream
+
+priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(value) { return value.clone() }
+    fallback.clone()
+}
+
+priv fn provider(stream: bool) -> openai.Config needs { std.sys.Env, std.sys.Stdio } fails { services.Failure } {
+    let defaults = openai.Config { key: env("OPENAI_API_KEY", "") }
+    if defaults.key.is_empty() {
+        std.sys.Stdio.eprintln("Set OPENAI_API_KEY before running this mode.")
+        fail services.Failure { reason: "missing API key" }
+    }
+    let model = if stream { env("OPENAI_STREAM_STT_MODEL", "gpt-4o-mini-transcribe") } else { env("OPENAI_STT_MODEL", defaults.stt) }
+    openai.select(openai.Config {
+        base: env("OPENAI_BASE_URL", defaults.base),
+        stt: model,
+        llm: env("OPENAI_LLM_MODEL", defaults.llm),
+        tts: env("OPENAI_TTS_MODEL", defaults.tts),
+        voice: env("OPENAI_VOICE", defaults.voice),
+        ..defaults
+    })?
+}
+
+priv fn demo() needs { std.tasks.Tasks, std.sys.Stdio, services.STTService, services.LLMService, services.TTSService }
+    fails { std.sys.IoError } {
+    let p = pipeline.voice()
+    let input: Vec<frames.Frame> = [.Start, .Audio(frames.Audio { pcm: [0, 0] }), .End]
+    let output = memory.run(mut p, input, 2)
+    for message in p.history { std.sys.Stdio.write_out("${message.role}: ${message.content}\n")? }
+    if output[1] is .Audio(a) { std.sys.Stdio.write_out("${a.pcm.len()} bytes at ${a.rate} Hz\n")? }
+}
+
+pub fn main() fails { std.sys.IoError, services.Failure } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if args.is_empty() { "demo" } else { args[0].clone() }
+        let port = std.num.parse_u16(env("BLOODSTREAM_PORT", "8765")) ?? 8765
+        let token = env("BLOODSTREAM_TOKEN", "")
+        let persistent = args.contains("--serve")
+        let external = args.contains("--bind-all")
+        let capacity = std.num.parse_u64(env("BLOODSTREAM_MAX_SESSIONS", "64")) ?? 0
+        if (persistent || external) && !(mode == "stream-mock" || mode == "stream-openai") ||
+            capacity < 1 || capacity > 1024 || (external && token.len() < 24) {
+            std.sys.Stdio.eprintln("Use --serve/--bind-all only with stream modes, 1–1024 sessions and a token of 24+ bytes for --bind-all.")
+            fail services.Failure { reason: "invalid server configuration" }
+        }
+        let config = websocket.Config { token, persistent, external, capacity, port, echo: mode == "echo", protobuf: args.contains("--protobuf") }
+        let stream = mode == "stream-openai" || mode == "stream-mock" || mode == "local-openai" || mode == "local-mock"
+        if mode == "local-realtime" || mode == "local-transcribe" {
+            provide { realtime.Socket, local.Hardware, local.AudioQueue } {
+                realtime.run(realtime.Options { transcribe: mode == "local-transcribe", simulate: args.contains("--simulate") })?
+            }
+        } else if stream {
+            let scripted = mode == "stream-mock" || mode == "local-mock"
+            let c = if scripted { openai.Config { key: "" } } else { provider(true)? }
+            let session = streaming.Session { config: c, scripted, json_logs: env("BLOODSTREAM_JSON_LOGS", "") == "1" }
+            let threshold = std.num.parse_u64(env("BLOODSTREAM_VAD_THRESHOLD", "600")) ?? 0
+            let silence = std.num.parse_u64(env("BLOODSTREAM_VAD_END_FRAMES", "25")) ?? 0
+            if threshold == 0 || threshold > 32768 || silence == 0 || silence > 500 {
+                std.sys.Stdio.eprintln("VAD threshold must be 1–32768 and end frames 1–500")
+                fail services.Failure { reason: "invalid VAD settings" }
+            }
+            let vad = audio.Vad.new(threshold, silence)
+            provide { openai.Curl } {
+                if mode.starts_with("local-") {
+                    let limit = try { std.num.parse_u64(env("BLOODSTREAM_MAX_TURNS", "0"))? } catch {
+                        _ => fail services.Failure { reason: "invalid BLOODSTREAM_MAX_TURNS" },
+                    }
+                    provide { local.Hardware, local.AudioQueue } {
+                        try { streaming.microphone(mut session, mut vad, limit)? } catch {
+                            services.Failure { reason } => {
+                                std.sys.Stdio.eprintln(reason)
+                                fail services.Failure { reason }
+                            },
+                        }
+                    }
+                } else {
+                    websocket.serve_stream(config, mut session, mut vad, args.contains("--vad"))?
+                }
+            }
+        } else if mode == "openai" {
+            let c = provider(false)?
+            provide { openai.Curl, openai.Speech(c.clone()), openai.Chat(c.clone()), openai.Voice(c.clone()) } {
+                websocket.serve(config)?
+            }
+        } else {
+            let device = mode == "local" || mode == "local-echo"
+            let fixture = if device { mock.beep() } else { frames.Audio { pcm: Vec.filled<u8>(3840, 0), rate: 24000 } }
+            provide { std.tasks.PoolTasks, mock.Speech("Hello"), mock.Chat("Hello from Bloodstream"), mock.Voice(fixture) } {
+                if mode == "demo" { demo()? }
+                else if device {
+                    provide { local.Hardware, local.DefaultDevice } {
+                        std.sys.Stdio.write_out("Recording three seconds on the default microphone, then playing back locally.\n")?
+                        let history = local.run(mode == "local-echo")?
+                        for message in history { std.sys.Stdio.write_out("${message.role}: ${message.content}\n")? }
+                    }
+                }
+                else if mode == "echo" || mode == "mock" { websocket.serve(config)? }
+                else { fail services.Failure { reason: "usage: bloodstream [demo|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--protobuf] [--vad] [--serve] [--bind-all]" } }
+            }
+        }
+    }
+}

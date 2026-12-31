@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloodstream · WebRTC</title>
+<style>
+body{margin:12vh auto;max-width:33rem;padding:1.5rem;font:18px/1.6 system-ui;background:#0b090c;color:#fff6ec}
+h1{letter-spacing:-.04em}strong{color:#ff6758}
+button{font:inherit;border:0;padding:.6em 1.2em;border-radius:2em;background:#ff6758;color:#140910;cursor:pointer}
+button:disabled{opacity:.45}audio{display:block;margin-top:1em;max-width:100%}
+</style>
+<h1>Bloodstream <strong>·</strong> WebRTC</h1>
+<p>Start opens the microphone for one local call. If the backend uses live providers, audio may leave this computer and incur charges. Use headphones.</p>
+<button id="start">Start</button> <button id="stop" disabled>Hang up</button>
+<p role="status" id="status">Microphone off</p>
+<audio autoplay controls></audio>
+<script>
+const peer = new RTCPeerConnection({iceServers: []});
+const start = document.querySelector("#start"), stop = document.querySelector("#stop");
+const statusText = document.querySelector("#status");
+let mic;
+function hangup() {
+  mic?.getTracks().forEach(t => t.stop());
+  peer.close();
+  stop.disabled = true;
+  statusText.textContent = "Call ended · microphone off";
+}
+stop.onclick = hangup;
+window.addEventListener("pagehide", hangup);
+peer.onconnectionstatechange = () => {
+  statusText.textContent = "Call " + peer.connectionState;
+  if (["disconnected", "failed", "closed"].includes(peer.connectionState)) hangup();
+};
+peer.ontrack = e => document.querySelector("audio").srcObject = new MediaStream([e.track]);
+start.onclick = async () => {
+  start.disabled = true;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({audio:true});
+    stop.disabled = false;
+    peer.addTrack(mic.getAudioTracks()[0], mic);
+    await peer.setLocalDescription(await peer.createOffer());
+    if (peer.iceGatheringState !== "complete") {
+      await new Promise(resolve => peer.onicegatheringstatechange = () => {
+        if (peer.iceGatheringState === "complete") resolve();
+      });
+    }
+    const response = await fetch("/offer", {method:"POST", body:peer.localDescription.sdp});
+    if (!response.ok) throw Error("Signaling failed");
+    await peer.setRemoteDescription({type:"answer",sdp:await response.text()});
+  } catch (err) {
+    hangup();
+    statusText.textContent = "Could not start call. " + err.message;
+  }
+};
+</script>
+</html>

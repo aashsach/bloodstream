@@ -1,0 +1,128 @@
+namespace pipeline
+
+@derive(Copy)
+priv enum Transform { One, Two, Stop }
+impl Worker for Transform {
+    fn apply(worker: Transform, frame: frames.Frame, _direction: frames.Direction) -> frames.Frame {
+        if worker is .Stop { return .Cancel }
+        if frame is .Text(text) {
+            let suffix = if worker is .One { "1" } else { "2" }
+            return .Text("$text$suffix")
+        }
+        frame.clone()
+    }
+}
+
+@timeout(ms: 3000)
+test "bounded async stages preserve direction and lifecycle under load" {
+    provide { std.tasks.PoolTasks } {
+        let stages: Vec<Transform> = [.One, .Two]
+        let input = std.sync.Channel.new<frames.Frame>(1)
+        let output = std.sync.Channel.new<frames.Frame>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        scope {
+            let run = fork { pump(stages, .Upstream, input, output, 1) }
+            let producer = fork {
+                assert input.send(.Start) is .Ok(_)
+                for i in 0..100u64 { assert input.send(.Text("$i")) is .Ok(_) }
+                assert input.send(.Interrupt) is .Ok(_)
+                assert input.send(.End) is .Ok(_)
+            }
+            assert (output.recv() ?? .Error("closed")) == .Start
+            for i in 0..100u64 { assert (output.recv() ?? .Error("closed")) == .Text("${i}21") }
+            assert (output.recv() ?? .Error("closed")) == .Interrupt
+            assert (output.recv() ?? .Error("closed")) == .End
+            std.tasks.Task.join_ok(move producer)
+            std.tasks.Task.join_ok(move run)
+        }
+        assert input.is_closed() && output.is_closed()
+    }
+}
+
+@timeout(ms: 3000)
+test "worker cancellation closes the capacity-one chain back to an idle source" {
+    provide { std.tasks.PoolTasks } {
+        let stages: Vec<Transform> = [.One, .Stop, .Two]
+        let input = std.sync.Channel.new<frames.Frame>(1)
+        let output = std.sync.Channel.new<frames.Frame>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        scope {
+            let run = fork { pump(stages, .Downstream, input, output, 1) }
+            assert input.send(.Start) is .Ok(_)
+            assert input.send(.Text("first")) is .Ok(_)
+            assert (output.recv() ?? .Error("closed")) == .Start
+            assert (output.recv() ?? .Error("closed")) == .Cancel
+            std.tasks.Task.join_ok(move run)
+            assert input.try_send(.Text("late")) is .Err(.Closed { .. })
+        }
+        assert output.try_recv() is .Err(.Closed)
+    }
+}
+
+@timeout(ms: 3000)
+test "closing a full sink releases all blocked capacity-one stages" {
+    provide { std.tasks.PoolTasks } {
+        let stages: Vec<Transform> = [.One, .Two]
+        let input = std.sync.Channel.new<frames.Frame>(1)
+        let output = std.sync.Channel.new<frames.Frame>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        scope {
+            let run = fork { pump(stages, .Downstream, input, output, 0) }
+            // One item at each endpoint and link, plus one in each worker.
+            for i in 0..5u64 { assert input.send(.Text("$i")) is .Ok(_) }
+            assert input.try_send(.Text("6")) is .Err(.Full { .. })
+            std.sync.Channel.close(output)
+            std.tasks.Task.join_ok(move run)
+        }
+        assert input.is_closed()
+        assert (output.recv() ?? .Error("closed")) == .Text("012")
+        assert output.try_recv() is .Err(.Closed)
+    }
+}
+
+@timeout(ms: 3000)
+test "task cancellation wakes idle stages with no input" {
+    provide { std.tasks.PoolTasks } {
+        let stages: Vec<Transform> = [.One, .Two]
+        let input = std.sync.Channel.new<frames.Frame>(1)
+        let output = std.sync.Channel.new<frames.Frame>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        scope {
+            let run = fork { pump(stages, .Downstream, input, output, 1) }
+            assert input.send(.Text("ready")) is .Ok(_)
+            assert (output.recv() ?? .Error("closed")) == .Text("ready12")
+            std.tasks.Task.cancel(move run)
+        }
+        assert input.is_closed() && output.is_closed()
+    }
+}
+
+@timeout(ms: 3000)
+test "empty async route forwards cancellation and wakes an overproducing sender" {
+    provide { std.tasks.PoolTasks } {
+        let stages: Vec<Transform> = []
+        let input = std.sync.Channel.new<frames.Frame>(1)
+        let output = std.sync.Channel.new<frames.Frame>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        scope {
+            let run = fork { pump(stages, .Downstream, input, output, 1) }
+            let producer = fork {
+                assert input.send(.Text("first")) is .Ok(_)
+                assert input.send(.Cancel) is .Ok(_)
+                if input.send(.Text("late")) is .Ok(_) {
+                    assert input.send(.Text("last")) is .Err(_)
+                }
+            }
+            assert (output.recv() ?? .Error("closed")) == .Text("first")
+            assert (output.recv() ?? .Error("closed")) == .Cancel
+            std.tasks.Task.join_ok(move producer)
+            std.tasks.Task.join_ok(move run)
+        }
+        assert output.try_recv() is .Err(.Closed)
+    }
+}

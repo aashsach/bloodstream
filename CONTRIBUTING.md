@@ -1,6 +1,6 @@
 # Contributing to Bloodstream
 
-A good first contribution is a small, reproducible difference between Bloodstream and [Pipecat](https://github.com/pipecat-ai/pipecat/tree/efd3772d365f3e1d06d6aafbbe68ed603c2232a9). For example, try a final audio chunk shorter than 40 ms or an interruption before a turn ends.
+A good first contribution is a regression test for a voice turn. Try a final audio chunk shorter than 40 ms or an interruption before the assistant finishes speaking.
 
 ## Report a difference
 
@@ -9,9 +9,9 @@ A good first contribution is a small, reproducible difference between Bloodstrea
 ## Make a change
 
 1. Follow the [quick start](README.md#quick-start) and work on a branch from `main`.
-2. Add a focused test beside the affected code in a `*_tests.blood` file. Use [mock services](services/mock/mock.blood) or a [simulated device](transports/local/audio_tests.blood) so it runs offline.
+2. Add a focused test beside the affected code in a `*_tests.blood` file. Use [mock services](core/mock/mock.blood) or a [simulated device](app/transports/local/audio_tests.blood) so it runs offline.
 3. Run the checks below. Include the [loopback suite](README.md#verification) for WebSocket, codec or HTTP changes.
-4. Open a pull request describing the observable difference and what you tested. Update the [compatibility table](README.md#pipecat-compatibility) when a capability changes.
+4. Open a pull request describing the observable difference and what you tested. Update the [capabilities table](README.md#capabilities) when a capability changes.
 
 ```sh
 blood check
@@ -21,4 +21,4 @@ blood build
 ./bloodstream demo
 ```
 
-The Pipecat checkout is a local reference. Keep it out of commits and preserve the [upstream attribution](PIPECAT-LICENSE) when adapting code.
+Keep local reference checkouts out of commits and preserve upstream license notices when adapting code.

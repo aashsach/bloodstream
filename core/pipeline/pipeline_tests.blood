@@ -1,0 +1,109 @@
+namespace pipeline
+
+priv fn a(frame: frames.Frame, _d: frames.Direction) -> frames.Frame {
+    if frame is .Text(s) { return .Text("${s}A") }
+    frame.clone()
+}
+priv fn b(frame: frames.Frame, _d: frames.Direction) -> frames.Frame {
+    if frame is .Text(s) { return .Text("${s}B") }
+    frame.clone()
+}
+
+test "direction and lifecycle" {
+    provide { mock.Speech(""), mock.Chat(""), mock.Voice(frames.Audio { pcm: [] }) } {
+        let p = Pipeline { stages: [.Map(a), .Map(b)] }
+        assert p.process(.Text(""), .Downstream) is .Error(_)
+        assert p.process(.Start, .Downstream) == .Start
+        assert p.process(.Text(""), .Downstream) == .Text("AB")
+        assert p.process(.Text(""), .Upstream) == .Text("BA")
+        assert p.process(.End, .Downstream) == .End
+        assert p.process(.Start, .Downstream) is .Error(_)
+    }
+}
+
+test "bounded memory transport drains mock turns before end" {
+    let clip = frames.Audio { pcm: [0, 1], rate: 24000 }
+    provide { mock.Speech("hi"), mock.Chat("hello"), mock.Voice(clip.clone()) } {
+        let p = voice()
+        let t = memory.Transport.new(2)
+        defer memory.Transport.release(move t)
+        assert t.offer(.Start)
+        assert t.offer(.Audio(clip.clone()))
+        assert !t.offer(.End)
+        let out = t.drain(mut p)
+        assert out[1] == .Audio(clip.clone())
+        assert t.offer(.Audio(clip.clone()))
+        assert t.offer(.End)
+        assert !t.offer(.Text("late"))
+        let last = t.drain(mut p)
+        assert last[0] == .Audio(clip.clone())
+        assert last[1] == .End
+        assert p.history.len() == 4
+        assert p.history[0].content == "hi"
+        assert p.history[3].content == "hello"
+    }
+}
+
+test "cancel discards pending media and preserves lifecycle" {
+    provide { mock.Speech(""), mock.Chat(""), mock.Voice(frames.Audio { pcm: [] }) } {
+        let t = memory.Transport.new(2)
+        defer memory.Transport.release(move t)
+        let p = voice()
+        assert t.offer(.Start)
+        assert t.offer(.Text("discard me"))
+        assert t.offer(.Cancel)
+        assert !t.offer(.Interrupt)
+        let out = t.drain(mut p)
+        assert out.len() == 2
+        assert out[0] == .Start
+        assert out[1] == .Cancel
+        assert p.state == .Closed
+    }
+}
+
+priv layer Broken: services.TTSService {
+    fn speak(_text: str) -> frames.Audio fails { services.Failure } {
+        fail services.Failure { reason: "offline" }
+    }
+}
+
+test "provider failure rolls back incomplete history" {
+    provide { mock.Speech("hi"), mock.Chat("hello"), Broken } {
+        let p = voice()
+        assert p.process(.Start, .Downstream) == .Start
+        assert p.process(.Audio(frames.Audio { pcm: [0, 0] }), .Downstream) == .Error("offline")
+        assert p.history.is_empty()
+        assert p.process(.End, .Downstream) == .End
+    }
+}
+
+@timeout(ms: 2000)
+test "scoped producer respects capacity one and stops at end" {
+    provide { std.tasks.PoolTasks, mock.Speech(""), mock.Chat(""), mock.Voice(frames.Audio { pcm: [] }) } {
+        let p = Pipeline { stages: [] }
+        let out = memory.run(mut p, [.Start, .Text("a"), .Text("b"), .End, .Text("late")], 1)
+        assert out.len() == 4
+        assert out[2] == .Text("b")
+        assert out[3] == .End
+    }
+}
+
+@derive(Copy)
+priv enum Letter { A, B }
+impl Worker for Letter {
+    fn apply(worker: Letter, frame: frames.Frame, direction: frames.Direction) -> frames.Frame {
+        if worker is .A { a(frame, direction) } else { b(frame, direction) }
+    }
+}
+
+test "parallel branches retain input and stage order across batches" {
+    provide { std.tasks.PoolTasks } {
+        let branches: Vec<Branch<Letter>> = [Branch { stages: [.A, .B] }, Branch { stages: [.B] }]
+        let input: Vec<frames.Frame> = [.Start, .Text("1"), .Text("2"), .End]
+        let batch = parallel(input, branches, .Downstream, 2)
+        assert batch.outputs[0] == [.Start, .Text("1AB"), .Text("2AB"), .End]
+        assert batch.outputs[1] == [.Start, .Text("1B"), .Text("2B"), .End]
+        assert batch.events.len() == 6
+        assert parallel(input, branches, .Upstream, 0).outputs[0][1] == .Text("1BA")
+    }
+}

@@ -2,19 +2,19 @@
 
 <img src="docs/assets/bloodstream.png" width="100%" alt="Bloodstream — red waveform and drop logo">
 
-**A voice pipeline in [Blood](https://github.com/anomalyco/blood), one [Pipecat](https://github.com/pipecat-ai/pipecat) feature at a time.**
+**Build real-time voice agents in [Blood](https://github.com/anomalyco/blood).**
 
-[Quick start](#quick-start) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Pipecat compatibility](#pipecat-compatibility) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
 
 </div>
 
-Speak, pause for a reply, then interrupt it mid-sentence. Bloodstream is an experimental port of Pipecat's voice pipeline with continuous macOS audio, streaming OpenAI services and a WebSocket interface. You can test each stage with synthetic audio before connecting a microphone.
+Speak, pause for a reply, then interrupt it mid-sentence. Bloodstream handles turn detection, streams speech and stops playback when you start talking again. Run it on your Mac or serve multiple conversations from one WebSocket process.
 
 **Start offline.** The first demo runs in memory with scripted providers. No microphone, Python runtime, or API key required.
 
 ## Quick start
 
-Tested on macOS with Blood 0.0.28, a C toolchain and libcurl development headers. The first dependency fetch requires network access.
+Tested on macOS and Linux ARM64 with Blood 0.0.28, a C toolchain and libcurl development headers. The first dependency fetch requires network access.
 
 ```sh
 git clone https://github.com/aashsach/bloodstream.git
@@ -60,11 +60,26 @@ For a live conversation, set `OPENAI_API_KEY` in a private `.env` file using the
 | `BLOODSTREAM_VAD_END_FRAMES` | 25 × 20 ms | Increase it if the assistant cuts in during pauses |
 | `BLOODSTREAM_MAX_TURNS` | 0 | Limit the number of completed local turns, or leave at zero for continuous listening |
 
+## Choose a voice stack
+
+| Goal | How to run it |
+| --- | --- |
+| OpenAI speech-to-speech on macOS | [`./bloodstream local-realtime`](docs/realtime.md) with optional semantic VAD |
+| Persistent transcription on macOS | [`./bloodstream local-transcribe`](docs/realtime.md#transcription) |
+| Mix speech providers | [Select Deepgram or OpenAI recognition and Cartesia, ElevenLabs or OpenAI synthesis](docs/providers.md). OpenAI handles chat. |
+| Host several calls | [`./bloodstream stream-mock --serve --vad`](docs/websocket.md#concurrent-sessions) or use `stream-openai` with the selected providers |
+| Connect a browser, room or phone | [WebRTC, LiveKit, Twilio and SIP/RTP bridges](docs/transports.md) |
+| Filter room audio | [Silero microphone client with echo cancellation and noise suppression](docs/dsp.md) |
+
+The native server runs without Python. The bridges, Silero client and [OpenTelemetry exporter](docs/telemetry.md) are optional Python tools. See [deployment](docs/deploy.md) for containers, access controls and release builds.
+
 ## Inside a turn
 
 ![A voice turn takes 16 kHz PCM through speech recognition, conversation history and synthesis to 24 kHz playback.](docs/assets/turn.svg)
 
-The [basic pipeline](pipeline/pipeline.blood) fits on one line.
+[voicecore](core/package.blood) is the reusable Blood package for frame types, audio, mock services and pipelines. The [worker guide](docs/pipeline.md) shows how to run stages concurrently with bounded queues and fan out across parallel branches.
+
+The [basic pipeline](core/pipeline/pipeline.blood) fits on one line.
 
 ```blood
 pub fn voice() -> Pipeline { Pipeline { stages: [.STT, .LLM, .TTS] } }
@@ -76,35 +91,35 @@ pub fn voice() -> Pipeline { Pipeline { stages: [.STT, .LLM, .TTS] } }
 | Language model | Transcript and session history | Assistant reply as text |
 | Speech synthesis | Assistant reply | Mono PCM16 audio for playback |
 
-The [streaming session](streaming/session.blood) runs capture, chat and synthesis concurrently. It sends completed audio segments for transcription, reads text deltas, and starts synthesizing the first phrase while chat continues generating. Voice activity detection (VAD) uses 60 ms of onset and up to 200 ms of pre-roll.
+The [streaming session](app/streaming/session.blood) runs capture, chat and synthesis concurrently. It sends completed audio segments for transcription, reads text deltas, and starts synthesizing the first phrase while chat continues generating. Voice activity detection (VAD) uses 60 ms of onset and up to 200 ms of pre-roll.
 
-When speech resumes, the [local loop](streaming/microphone.blood) stops queued playback and cancels outstanding requests. Only completed exchanges enter the next prompt. The session retains the last 12 pairs. A canceled request may already have consumed provider tokens.
+When speech resumes, the [local loop](app/streaming/microphone.blood) stops queued playback and cancels outstanding requests. Only completed exchanges enter the next prompt. The session retains the last 12 pairs. A canceled request may already have consumed provider tokens.
 
-Three transports share the same frame types. [Memory](transports/memory/memory.blood) uses a bounded queue, [local audio](transports/local/audio.blood) captures 20 ms buffers, and [WebSocket](transports/websocket/session.blood) paces output in chunks of up to 40 ms.
+Three transports share the same frame types. [Memory](core/memory/memory.blood) uses a bounded queue, [local audio](app/transports/local/audio.blood) captures 20 ms buffers, and [WebSocket](app/transports/websocket/session.blood) paces output in chunks of up to 40 ms.
 
 <details>
 <summary><strong>Build a provider or processor</strong></summary>
 
-Implement one of the [service interfaces](services/contracts.blood) as a Blood layer. The [mock providers](services/mock/mock.blood) are the smallest examples. Bind your layer in the `provide` block in [main.blood](main.blood) and keep the other two services mocked. Return `services.Failure` with a message safe to show the client.
+Implement one of the [service interfaces](core/contracts.blood) as a Blood layer. The [mock providers](core/mock/mock.blood) are the smallest examples. Bind your layer in the `provide` block in [main.blood](app/main.blood) and keep the other two services mocked. Return `services.Failure` with a message safe to show the client.
 
-Use [`processors.Stage.Map`](processors/processor.blood) for a frame transform. A pipeline starts with `Start`, routes downstream frames in stage order and upstream frames in reverse, then closes on `End` or `Cancel`. For a finite batch, `memory.run` handles backpressure. If you manage the queue yourself, `offer` returns false when full or closed. Drain before retrying a full queue.
+Use [`processors.Stage.Map`](core/processors/processor.blood) for a frame transform. A pipeline starts with `Start`, routes downstream frames in stage order and upstream frames in reverse, then closes on `End` or `Cancel`. For a finite batch, `memory.run` handles backpressure. If you manage the queue yourself, `offer` returns false when full or closed. Drain before retrying a full queue.
 
 </details>
 
-## Pipecat compatibility
+## Capabilities
 
-The reference is [Pipecat at `efd3772d3`](https://github.com/pipecat-ai/pipecat/tree/efd3772d365f3e1d06d6aafbbe68ed603c2232a9). Bloodstream implements a turn-based subset.
+Choose a pipeline with separate recognition, chat and synthesis stages, or connect directly to OpenAI Realtime for speech-to-speech.
 
 | Area | Working today | Current boundary |
 | --- | --- | --- |
 | Pipeline | Ordered frames, reverse routing, bounded queues, interruption, history rollback | One active reply per conversation |
-| Local audio | Continuous microphone and speaker queues on macOS, energy VAD and barge-in | Default devices, no acoustic echo cancellation |
-| WebSocket | Raw PCM or Pipecat Protobuf, explicit or automatic turns, streaming audio | One loopback connection per process |
+| Local audio | Continuous microphone and speaker queues on macOS, energy VAD and barge-in | Native modes use default devices. The optional DSP client provides echo cancellation. |
+| WebSocket | Raw PCM or Protobuf, explicit or automatic turns, streaming audio | Multi-session serving requires a streaming mode and `--serve` |
 | Protobuf | Audio, text, transcription, message and interruption frames | Turn controls use plain text |
-| Providers | Mock and OpenAI HTTP, streaming transcription events, chat tokens and PCM | Segmented WAV input, no persistent realtime inference socket |
+| Providers | OpenAI Realtime, OpenAI HTTP, Deepgram, ElevenLabs, Cartesia and mocks | Cascaded recognition transcribes segments. Direct Realtime modes use persistent sockets. |
 | Audio | Mono PCM16 resampling between 8 and 48 kHz | Raw input expects 16 kHz, voice playback uses 24 kHz |
 
-Long speech is divided at a quiet 20 ms interval near the four-second mark when at least five seconds are buffered. Each segment is transcribed independently, so words spanning a split can be misheard. WebRTC and telephony are outside this implementation.
+Long speech is divided at a quiet 20 ms interval near the four-second mark when at least five seconds are buffered. Each segment is transcribed independently, so words spanning a split can be misheard. Each optional WebRTC or telephony bridge handles one call.
 
 ### Send a WAV through the server
 
@@ -118,27 +133,29 @@ For a synthesized reply, switch to `./bloodstream stream-mock` or `./bloodstream
 
 ## Benchmarks
 
-[**Bloodstream vs Flowcat vs Pipecat**](docs/flowcat.md) compares 450 mock turns on the same host. With four concurrent sessions, median first audio took 0.370 ms in Bloodstream, 0.379 ms in Flowcat and 1.514 ms in Pipecat. The two native engines traded places across trials. The report maps their frame, processor and transport APIs and explains the Rust protocol adapter.
+One Bloodstream process served **500 concurrent WebSocket sessions** in a local [streaming load test](docs/load.md). The test opened connections in groups of up to 32 and waited for every client to connect before sending audio.
 
-The earlier [comparison with Pipecat](docs/benchmarks.md) covers **300 timed mock turns** and three matching wire traces. In a warmed single-session run on an Apple M5 Max, median time from `turn_end` to the first audio chunk was **0.153 ms** for Bloodstream and **0.670 ms** for Pipecat. These are local mock pipeline timings. They exclude model inference, microphone capture and internet latency.
+| Connected clients | Median time to first audio | p99 |
+| ---: | ---: | ---: |
+| 10 | 13.25 ms | 13.91 ms |
+| 100 | 14.17 ms | 16.77 ms |
+| 500 | 20.48 ms | 28.65 ms |
 
-[![First audio latency for one and four concurrent mock sessions](benchmarks/latency.svg)](docs/benchmarks.md)
-
-See the [raw samples](benchmarks/results.json) and [reproduction steps](docs/benchmarks.md#reproduce) for the pinned builds, CPU, memory, p95 timings and limitations.
+A separate two-minute soak completed 5,000 turns. Both tests used mock providers and excluded model inference and physical audio. See the [three-engine comparison](docs/benchmarks.md#phase-8-three-engines) for 450 timed turns and protocol checks.
 
 ## Verification
 
-**35 Blood tests passed** on macOS. A separate [loopback suite](examples/check_loopback.py) exercises the compiled executable with a Python WebSocket client and Pipecat's own Protobuf bindings.
+Run `blood test` for the native suite. The [loopback suite](examples/check_loopback.py) checks the compiled executable against a Python WebSocket client and reference Protobuf bindings.
 
 | Check | What passed |
 | --- | --- |
-| [Pipeline](pipeline/pipeline_tests.blood) | Frame order in both directions, a capacity-one queue, cancellation, graceful drain and rollback |
-| [Audio](audio/audio_tests.blood) and [devices](transports/local/audio_tests.blood) | WAV headers, partial chunks, timestamps, simulated microphone and speaker failures |
-| [Wire format](serializers/protobuf_tests.blood) | Explicit zero timestamps, empty interruption frames and malformed input |
+| [Pipeline](core/pipeline/pipeline_tests.blood) | Frame order in both directions, a capacity-one queue, cancellation, graceful drain and rollback |
+| [Audio](core/audio/audio_tests.blood) and [devices](app/transports/local/audio_tests.blood) | WAV headers, partial chunks, timestamps, simulated microphone and speaker failures |
+| [Wire format](app/serializers/protobuf_tests.blood) | Explicit zero timestamps, empty interruption frames and malformed input |
 | [Native loopback](examples/check_loopback.py) | Byte-identical WAV echo, Python Protobuf round trips, paced output and listener teardown |
-| [OpenAI adapters](services/openai/provider.blood) | Recovery from a simulated HTTP 429 followed by two turns with shared history |
+| [OpenAI adapters](app/services/openai/provider.blood) | Recovery from a simulated HTTP 429 followed by two turns with shared history |
 
-The [streaming checks](examples/check_streaming.py) keep the chat response open until the client receives PCM, verify cancellation of a stalled transcription, and check turn history after a retry. They run offline with simulated services. The [microphone tests](streaming/session_tests.blood) use a simulated device.
+The [streaming checks](examples/check_streaming.py) keep the chat response open until the client receives PCM, verify cancellation of a stalled transcription, and check turn history after a retry. They run offline with simulated services. The [microphone tests](app/streaming/session_tests.blood) use a simulated device.
 
 Separate smoke checks completed a three-second macOS hardware echo and an OpenAI streaming turn using synthetic speech. The live client received its first PCM after **3.79 s** and the full 1.2-second reply after **5.04 s**. This is one observation, measured from `turn_end`. Conversation quality on a physical microphone with live providers still needs listening tests.
 
@@ -148,26 +165,17 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 blood lint
 blood build
 uv run --no-project --with 'websockets>=15' python -B examples/check_streaming.py
+uv run --no-project --with 'websockets>=15' python -B examples/check_sessions.py
+uv run --no-project --with 'websockets>=15' python -B examples/check_providers.py
+uv run --no-project --with 'websockets>=15' python -B examples/check_realtime.py
 ```
 
-<details>
-<summary><strong>Reproduce the Python interoperability checks</strong></summary>
-
-The suite needs uv, permission to bind loopback ports and a Pipecat checkout under `pipecat/`. If you already have that checkout, skip the clone and confirm its revision before comparing results.
-
-```sh
-git clone --revision=efd3772d365f3e1d06d6aafbbe68ed603c2232a9 https://github.com/pipecat-ai/pipecat.git pipecat
-uv run --no-project --with protobuf --with 'websockets>=15' python -B examples/check_loopback.py
-```
-
-Once dependencies are cached, add `--offline` after `uv run`.
-
-</details>
+See the [interoperability guide](docs/websocket.md#interoperability-checks) to run the Protobuf checks.
 
 ## Contributing
 
-Found a frame that behaves differently in Pipecat? [Report a reproducible case](https://github.com/aashsach/bloodstream/issues/new/choose) or [add a regression test](CONTRIBUTING.md). Synthetic audio is ideal for sharing examples.
+Found a dropped frame, delayed reply or unexpected interruption? [Report a reproducible case](https://github.com/aashsach/bloodstream/issues/new/choose) or [add a regression test](CONTRIBUTING.md). Use synthetic audio for shared examples.
 
 ---
 
-Bloodstream is an independent experiment. The native executable uses Blood's HTTP and Protobuf packages, system libcurl and macOS AudioToolbox. Python is used for the sample client, interoperability checks and benchmarks. See [Pipecat's BSD license](PIPECAT-LICENSE) for upstream attribution.
+Bloodstream adapts parts of Pipecat’s voice pipeline under its [BSD 2-Clause license](PIPECAT-LICENSE).

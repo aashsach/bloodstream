@@ -1,0 +1,154 @@
+// Shared by both buffered and streaming calls. Only the selected provider's
+// credentials are loaded. Each route carries its own origin and key.
+namespace openai
+
+pub struct Endpoint {
+    base: str
+    key: str
+    model: str
+    voice: str = ""
+}
+pub enum Recognition { OpenAI, Deepgram(Endpoint) }
+pub enum Synthesis { OpenAI, ElevenLabs(Endpoint), Cartesia(Endpoint) }
+
+priv fn option(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(value) { return value.trim() }
+    fallback.clone()
+}
+
+priv fn check_config(base: str, key: str) fails { services.Failure } {
+    if key.trim().is_empty() || key.contains("\r") || key.contains("\n") || !allowed_base(base) {
+        fail services.Failure { reason: "missing API key or invalid endpoint" }
+    }
+}
+
+priv struct Defaults {
+    base: str
+    model: str
+    voice: str = ""
+}
+
+priv fn endpoint(name: str, defaults: Defaults) -> Endpoint
+    needs { std.sys.Env, std.sys.Stdio } fails { services.Failure } {
+    let service = Endpoint {
+        key: option("${name}_API_KEY", ""),
+        base: option("${name}_BASE_URL", defaults.base),
+        model: option("${name}_MODEL", defaults.model),
+        voice: if defaults.voice.is_empty() { "" } else { option("${name}_VOICE_ID", defaults.voice) }
+    }
+    if service.key.is_empty() || service.model.is_empty() || (!defaults.voice.is_empty() && service.voice.is_empty()) {
+        std.sys.Stdio.eprintln("Check ${name}_API_KEY and ${name} model/voice settings.")
+        fail services.Failure { reason: "missing provider configuration" }
+    }
+    check_config(service.base, service.key)?
+    service
+}
+
+pub fn select(move config: Config) -> Config
+    needs { std.sys.Env, std.sys.Stdio } fails { services.Failure } {
+    check_config(config.base, config.key)?
+    let input: Recognition = match option("BLOODSTREAM_STT", "openai") {
+        "openai" => .OpenAI,
+        "deepgram" => .Deepgram(endpoint("DEEPGRAM", Defaults {
+            base: "https://api.deepgram.com/v1", model: "nova-3", voice: "",
+        })?),
+        _ => {
+            std.sys.Stdio.eprintln("BLOODSTREAM_STT must be openai or deepgram")
+            fail services.Failure { reason: "invalid STT provider" }
+        },
+    }
+    let output: Synthesis = match option("BLOODSTREAM_TTS", "openai") {
+        "openai" => .OpenAI,
+        "elevenlabs" => .ElevenLabs(endpoint("ELEVENLABS", Defaults {
+            base: "https://api.elevenlabs.io/v1", model: "eleven_flash_v2_5", voice: "JBFqnCBsd6RMkjVDRZzb",
+        })?),
+        "cartesia" => .Cartesia(endpoint("CARTESIA", Defaults {
+            base: "https://api.cartesia.ai", model: "sonic-3.6", voice: "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+        })?),
+        _ => {
+            std.sys.Stdio.eprintln("BLOODSTREAM_TTS must be openai, elevenlabs or cartesia")
+            fail services.Failure { reason: "invalid TTS provider" }
+        },
+    }
+    Config { input, output, ..config }
+}
+
+// Matches the request kinds in post.c. C derives headers and response guards
+// from this field, never from a URL substring or user-supplied header list.
+priv const JSON: u8 = 0
+priv const WAV: u8 = 1
+priv const PCM: u8 = 2
+priv const CARTESIA: u8 = 3
+priv const ELEVENLABS: u8 = 4
+
+priv struct Request {
+    url: str
+    auth: str
+    body: Vec<u8>
+    model: str = ""
+    format: u8 = JSON
+}
+
+priv fn standard(c: Config, path: str, body: [u8], model: str, format: u8) -> Request fails { services.Failure } {
+    check_config(c.base, c.key)?
+    Request { url: "${c.base}$path", auth: "Authorization: Bearer ${c.key}", body: body.to_vec(), model: model.clone(), format }
+}
+
+priv fn recognize(c: Config, clip: frames.Audio) -> Request fails { services.Failure } {
+    let data = audio.wav(clip)?
+    if c.input is .Deepgram(e) {
+        check_config(e.base, e.key)?
+        let model = ""
+        std.url.encode_component(mut model, e.model)
+        return Request {
+            url: "${e.base}/listen?model=$model&smart_format=true",
+            auth: "Authorization: Token ${e.key}",
+            body: data, format: WAV,
+        }
+    }
+    standard(c, "/audio/transcriptions", data, c.stt, JSON)?
+}
+
+priv fn transcript(data: [u8]) -> str fails { services.Failure } {
+    let root = std.json.Cursor.new(data)
+    try {
+        root.field("results")?.field("channels")?.index(0)?.field("alternatives")?.index(0)?.field("transcript")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail services.Failure { reason: "malformed Deepgram response" },
+    }
+}
+
+@derive(std.Json)
+priv struct ElevenRequest { text: str, model_id: str }
+@derive(std.Json)
+priv struct RawPcm { container: str = "raw", encoding: str = "pcm_s16le", sample_rate: u32 = 24000 }
+@derive(std.Json)
+priv struct CartesiaRequest { transcript: str, model_id: str, voice: str, output_format: RawPcm = RawPcm {} }
+
+priv fn synthesize(c: Config, text: str) -> Request fails { services.Failure } {
+    match c.output {
+        .ElevenLabs(e) => {
+            check_config(e.base, e.key)?
+            let voice = ""
+            std.url.encode_component(mut voice, e.voice)
+            let json = std.json.encode(ElevenRequest { text: text.clone(), model_id: e.model.clone() })
+            Request {
+                url: "${e.base}/text-to-speech/$voice/stream?output_format=pcm_24000",
+                auth: "xi-api-key: ${e.key}",
+                body: std.bytes.of_str(json), format: ELEVENLABS,
+            }
+        },
+        .Cartesia(e) => {
+            check_config(e.base, e.key)?
+            let json = std.json.encode(CartesiaRequest { transcript: text.clone(), model_id: e.model.clone(), voice: e.voice.clone() })
+            Request {
+                url: "${e.base}/tts/bytes", auth: "Authorization: Bearer ${e.key}",
+                body: std.bytes.of_str(json), format: CARTESIA,
+            }
+        },
+        .OpenAI => {
+            let json = std.json.encode(SpeechRequest { model: c.tts.clone(), voice: c.voice.clone(), input: text.clone() })
+            standard(c, "/audio/speech", json, "", PCM)?
+        },
+    }
+}

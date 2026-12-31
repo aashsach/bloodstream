@@ -21,12 +21,12 @@
 
 | Construct | Bloodstream | Flowcat |
 | --- | --- | --- |
-| Typed frames and direction | [Frame and Direction](../frames/frame.blood) | [Frame, Direction, AudioFrame](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/processor/frame.rs) plus metadata and intermediate events |
-| Processing | [Ordered stages and transforms](../processors/processor.blood) | [FrameProcessor, Envelope and Link](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/processor/mod.rs) with asynchronous forwarding |
-| Scheduling | [Pipeline](../pipeline/pipeline.blood) and a separate [streaming session](../streaming/session.blood) | [PipelineTask and PipelineRunner](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/pipeline/mod.rs) with channel-linked tasks and parallel branches |
-| Conversation | [STT, chat and TTS layers](../services/contracts.blood) with per-session history | [Cascaded pipeline](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/pipeline/cascaded.rs) with separate user and assistant aggregators |
-| Voice detection | [Energy threshold, pre-roll and silence](../audio/vad.blood) | [VadAnalyzer and VadProcessor](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/audio/vad.rs) with optional Silero inference |
-| Microphone and speaker | [macOS AudioToolbox](../transports/local/device.c) | [Local transport stub](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-transports/src/local.rs) at this revision |
+| Typed frames and direction | [Frame and Direction](../core/frames/frame.blood) | [Frame, Direction, AudioFrame](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/processor/frame.rs) plus metadata and intermediate events |
+| Processing | [Ordered stages and transforms](../core/processors/processor.blood) | [FrameProcessor, Envelope and Link](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/processor/mod.rs) with asynchronous forwarding |
+| Scheduling | [Pipeline](../core/pipeline/pipeline.blood) and a separate [streaming session](../app/streaming/session.blood) | [PipelineTask and PipelineRunner](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/pipeline/mod.rs) with channel-linked tasks and parallel branches |
+| Conversation | [STT, chat and TTS layers](../core/contracts.blood) with per-session history | [Cascaded pipeline](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/pipeline/cascaded.rs) with separate user and assistant aggregators |
+| Voice detection | [Energy threshold, pre-roll and silence](../core/audio/vad.blood) | [VadAnalyzer and VadProcessor](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-core/src/audio/vad.rs) with optional Silero inference |
+| Microphone and speaker | [macOS AudioToolbox](../app/transports/local/device.c) | [Local transport stub](https://github.com/AreevAI/flowcat/blob/9eb2999c3325859d0b9afd233b97f22774e577df/flowcat-transports/src/local.rs) at this revision |
 
 ## What the numbers measure
 

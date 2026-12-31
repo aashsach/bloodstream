@@ -1,0 +1,108 @@
+namespace websocket
+
+pub struct Config {
+    token: str = ""
+    capacity: u64 = 1
+    persistent: bool = false
+    external: bool = false
+    port: u16 = 8765
+    echo: bool = false
+    protobuf: bool = false
+}
+
+priv fn write_audio(fd: std.os.Fd, clip: frames.Audio, protobuf: bool)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, services.Failure } {
+    if !audio.valid(clip) { fail services.Failure { reason: "invalid output audio" } }
+    let start = std.sys.Clock.now()
+    let offset: u64 = 0
+    while offset < clip.pcm.len() {
+        let part = audio.chunk(clip, offset)
+        offset += part.pcm.len()
+        if protobuf {
+            let bytes = serializers.encode(serializers.Packet { frame: .Audio(part) })?
+            send(fd, 2, bytes)?
+        } else { send(fd, 2, part.pcm)? }
+        let elapsed = std.sys.Clock.now() - start
+        let target = offset * 500000000 / clip.rate.to_u64()
+        if target > elapsed { std.sys.Clock.sleep(std.time.Duration { ns: (target - elapsed).to_i64() }) }
+    }
+}
+
+priv fn incoming(wire: http.WsFrame, protobuf: bool) -> frames.Frame fails { services.Failure } {
+    if wire.opcode == 1 {
+        let command = std.text.from_utf8(wire.payload) ?? ""
+        match command {
+            "turn_end" => { return .TurnEnd },
+            "end" => { return .End },
+            "cancel" => { return .Cancel },
+            "interrupt" => { return .Interrupt },
+            _ => fail services.Failure { reason: "unknown command" },
+        }
+    }
+    if wire.opcode != 2 { fail services.Failure { reason: "expected binary audio" } }
+    if protobuf { return serializers.decode(wire.payload)?.frame }
+    .Audio(frames.Audio { pcm: wire.payload.clone() })
+}
+
+priv fn session(fd: std.os.Fd, config: Config)
+    needs { std.sys.Net, std.sys.Clock, services.STTService, services.LLMService, services.TTSService }
+    fails { std.sys.IoError, services.Failure } {
+    let rx = std.bytes.Bytes.new()
+    handshake(fd, mut rx, config.token)?
+    let p = if config.echo { pipeline.Pipeline { stages: [] } } else { pipeline.voice() }
+    let _started = p.process(.Start, .Downstream)
+    let buffer = std.bytes.Bytes.new()
+    while receive(fd, mut rx)? is .Some(wire) {
+        if wire.opcode == 9 { send(fd, 10, wire.payload)?; continue }
+        if wire.opcode == 10 { continue }
+        if wire.opcode == 8 {
+            let _cancelled = p.process(.Cancel, .Downstream)
+            send(fd, 8, [])?
+            return
+        }
+        let input = incoming(wire, config.protobuf)?
+        if input is .Cancel | .End {
+            let _closed = p.process(input, .Downstream)
+            send(fd, 8, [3, 232])?
+            return
+        }
+        if input is .Interrupt {
+            buffer.clear()
+            let _interrupted = p.process(input, .Downstream)
+            continue
+        }
+        if input is .Audio(a) {
+            if !audio.valid(a) || a.rate != 16000 || a.pcm.len() + buffer.len() > audio.MAX_INPUT {
+                fail services.Failure { reason: "expected up to 60 seconds of 16 kHz mono PCM16" }
+            }
+            if !config.echo { buffer.push_bytes(a.pcm); continue }
+        } else if input is .TurnEnd {
+            if config.echo { send(fd, 1, "turn_done")?; continue }
+            if buffer.is_empty() { send(fd, 1, "error: empty turn")?; continue }
+            let data = std.mem.take(mut buffer)
+            input = .Audio(frames.Audio { pcm: std.bytes.Bytes.into_vec(move data) })
+        } else if !config.echo {
+            fail services.Failure { reason: "expected audio or control" }
+        }
+        let result = p.process(input, .Downstream)
+        match result {
+            .Audio(clip) => write_audio(fd, clip, config.protobuf)?,
+            .Error(reason) => { send(fd, 1, "error: $reason")?; continue },
+            _ => send(fd, 2, serializers.encode(serializers.Packet { frame: result.clone() })?)?,
+        }
+        if !config.echo { send(fd, 1, "turn_done")? }
+    }
+    let _cancelled = p.process(.Cancel, .Downstream)
+}
+
+pub fn serve(config: Config)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, services.STTService, services.LLMService, services.TTSService }
+    fails { std.sys.IoError, services.Failure } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: config.port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener)?
+    std.sys.Stdio.write_out("Listening on ws://127.0.0.1:${std.sys.Net.local_port(listener)?}\n")?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move fd)?
+    session(fd, config)?
+}

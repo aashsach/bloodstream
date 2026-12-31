@@ -1,0 +1,238 @@
+namespace websocket
+
+/// Read at most one message per pump, allowing provider requests to make progress
+/// even when a client sends only a partial WebSocket frame.
+priv fn poll_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame>
+    needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+    match http.ws_decode_frame(rx, audio.MAX_INPUT + 1024) {
+        .Incomplete => {
+            let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { return .None },
+                _ => ?,
+            }
+            if n == 0 { return .Some(http.WsFrame { fin: true, opcode: 8, payload: [] }) }
+            .None
+        },
+        .Frame { frame, consumed } => {
+            if !frame.masked || !frame.fin { fail services.Failure { reason: "expected masked, unfragmented frame" } }
+            rx.consume(consumed)
+            .Some(frame.clone())
+        },
+        _ => fail services.Failure { reason: "bad WebSocket frame" },
+    }
+}
+
+priv struct Output {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    due: u64 = 0
+    stalled_since: u64 = 0
+}
+
+priv fn Output.flush(mut out: Output, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, services.Failure } {
+    if out.bytes.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if out.stalled_since == 0 { out.stalled_since = now }
+    if now - out.stalled_since > 10000000000 { fail services.Failure { reason: "WebSocket write timeout" } }
+    let n = try { std.sys.Net.send_from(fd, out.bytes, out.offset)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return },
+        _ => ?,
+    }
+    if n > 0 { out.stalled_since = 0 }
+    out.offset += n
+    if out.offset == out.bytes.len() { out.offset = 0; out.bytes.clear() }
+}
+
+priv fn Output.queue(mut out: Output, opcode: u8, data: [u8]) fails { services.Failure } {
+    if out.bytes.len() > 65536 { fail services.Failure { reason: "WebSocket output stalled" } }
+    http.ws_encode_frame_into(mut out.bytes, true, opcode, data, .None)
+}
+
+priv fn Output.barge(mut out: Output) fails { services.Failure } {
+    // A partially written frame must finish before the interruption marker.
+    out.due = 0
+    out.queue(1, "interrupted")?
+}
+
+priv fn Output.play(mut out: Output, mut s: streaming.Session, protobuf: bool)
+    needs { std.sys.Clock, std.sys.Stdio, openai.Curl } fails { services.Failure } {
+    let now = std.sys.Clock.now()
+    if !out.bytes.is_empty() || now < out.due { return }
+    if s.next() is .Some(clip) {
+        let n = clip.pcm.len()
+        if protobuf {
+            out.queue(2, serializers.encode(serializers.Packet { frame: .Audio(clip.clone()) })?)?
+        } else { out.queue(2, clip.pcm)? }
+        s.sent(n)
+        let start = if now - out.due > 20000000 { now } else { out.due }
+        out.due = start + n * 500000000 / 24000
+    } else if s.drained() {
+        std.sys.Stdio.eprintln(s.commit())
+        out.queue(1, "turn_done")?
+    }
+}
+
+priv fn command(mut s: streaming.Session, mut out: Output, input: frames.Frame, mut vad: audio.Vad, auto: bool)
+    needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+    match input {
+        .Interrupt => {
+            s.interrupt()
+            vad = audio.Vad.new(vad.threshold, vad.end_frames)
+            out.barge()?
+        },
+        .TurnEnd => {
+            if auto { fail services.Failure { reason: "automatic mode expects 20 ms audio frames" } }
+            s.submit()?
+        },
+        .Audio(a) => {
+            let clip = audio.resample(a, 16000)?
+            if auto {
+                if s.listen(vad.push(clip)?)? { out.barge()? }
+            } else {
+                if s.turn.submitted { s.interrupt(); out.barge()? }
+                s.append(clip)?
+            }
+        },
+        _ => fail services.Failure { reason: "expected audio or control" },
+    }
+}
+
+// Each connection has private VAD, history, buffers, timing and provider handles.
+// File descriptors stay in a parallel linear vector with the same swap-remove order.
+priv struct Client {
+    session: streaming.Session
+    vad: audio.Vad
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: Output = Output {}
+    upgraded: bool = false
+    ending: bool = false
+    closing: bool = false
+    activity: u64
+}
+
+priv fn Client.begin(mut c: Client, fd: std.os.Fd, token: str) needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+    let n = try { std.sys.Net.recv_upto(fd, mut c.rx, 4096)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return },
+        _ => ?,
+    }
+    if n == 0 { fail services.Failure { reason: "peer closed" } }
+    let start = if c.rx.len() > n + 3 { c.rx.len() - n - 3 } else { 0u64 }
+    for i in start..c.rx.len() {
+        if i + 4 > c.rx.len() { break }
+        if std.bytes.load_u32_le(c.rx, i) == 0x0a0d0a0d {
+            let request = std.text.from_utf8_slice(c.rx.view_of()[0..i+4]) ?? ""
+            if request.starts_with("GET /healthz HTTP/1.1\r\n") {
+                c.out.bytes.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                c.upgraded = true
+                c.closing = true
+                return
+            }
+            let reply = upgrade(c.rx.view_of()[0..i+4], token)?
+            c.out.bytes.push_str(reply)
+            c.rx.consume(i+4)
+            c.upgraded = true
+            return
+        }
+    }
+    if c.rx.len() >= 16384 { fail services.Failure { reason: "oversized handshake" } }
+}
+
+priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) -> bool
+    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+    fails { std.sys.IoError, services.Failure } {
+    let now = std.sys.Clock.now()
+    if !c.upgraded {
+        if now - c.activity > 5000000000 { return false }
+        c.begin(fd, config.token)?
+        return true
+    }
+    c.out.flush(fd)?
+    if c.closing { return !c.out.bytes.is_empty() }
+    if now - c.activity > 180000000000 { return false }
+    if poll_frame(fd, mut c.rx)? is .Some(wire) {
+        c.activity = now
+        if wire.opcode == 8 {
+            c.out.queue(8, [3, 232])?
+            c.closing = true
+            return true
+        }
+        if wire.opcode == 9 { c.out.queue(10, wire.payload)?; return true }
+        if wire.opcode == 10 { return true }
+        let input = incoming(wire, config.protobuf)?
+        if input is .Cancel { c.session.interrupt(); c.ending = true }
+        else if input is .End { c.ending = true }
+        else if !c.ending {
+            try {
+                command(mut c.session, mut c.out, input, mut c.vad, auto)?
+            } catch {
+                services.Failure { reason } => c.out.queue(1, "error: $reason")?,
+            }
+        }
+    }
+    if c.ending && !c.session.turn.submitted {
+        c.out.queue(8, [3, 232])?
+        c.closing = true
+        return true
+    }
+    try { c.session.tick()? } catch {
+        services.Failure { reason } => {
+            c.session.reset()
+            c.vad = audio.Vad.new(c.vad.threshold, c.vad.end_frames)
+            c.out.due = 0
+            c.out.queue(1, "error: $reason")?
+        },
+    }
+    c.out.play(mut c.session, config.protobuf)?
+    true
+}
+
+priv fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        _ => ?,
+    }
+}
+
+pub fn serve_stream(config: Config, mut s: streaming.Session, mut vad: audio.Vad, auto: bool)
+    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let host = if config.external { 0u32 } else { 0x7f000001u32 }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: host }, port: config.port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close(move listener)?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let address = if config.external { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.write_out("Listening on ws://${address}:${std.sys.Net.local_port(listener)?}\n")?
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move sockets) { move fd => std.sys.Net.close(move fd) ?? () }
+    let clients: Vec<Client> = []
+    defer { let k = clients.len(); while k > 0 { k -= 1; clients[k].session.reset() } }
+    let capacity = if config.persistent { config.capacity } else { 1u64 }
+    loop {
+        let i = clients.len()
+        while i > 0 {
+            i -= 1
+            let keep = try { clients[i].step(sockets.view_linear()[i], config, auto)? }
+                catch { std.sys.IoError { .. } | services.Failure { .. } => false }
+            if !keep {
+                clients[i].session.reset()
+                let _old = clients.swap_remove(i) ?? { break }
+                let fd = sockets.swap_remove(i) ?? { break }
+                std.sys.Net.close(move fd)?
+                if !config.persistent { return }
+            }
+        }
+        for _ in 0..32u64 {
+            if !config.persistent && clients.len() >= capacity { break }
+            let .Some(fd) = accept(listener)? else { break }
+            if clients.len() >= capacity {
+                std.sys.Net.send(fd, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") ?? ()
+                std.sys.Net.close(move fd)?
+                break
+            }
+            sockets.push_linear(move fd)
+            clients.push(Client { session: s.clone(), vad: vad.clone(), activity: std.sys.Clock.now() })
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1500000 })
+    }
+}

@@ -1,0 +1,66 @@
+namespace pipeline
+
+pub trait Worker {
+    fn apply(worker: Self, frame: frames.Frame, direction: frames.Direction) -> frames.Frame
+}
+
+pub struct Branch<T> {
+    stages: Vec<T>
+}
+
+@derive(Copy, Eq)
+pub struct StageEvent {
+    branch: u64
+    stage: u64
+    count: u64
+}
+
+pub struct Batch {
+    outputs: Vec<Vec<frames.Frame>>
+    events: Vec<StageEvent>
+}
+
+/// Run independent maps on the task pool. A batch is the backpressure boundary.
+/// Branch, frame and observer order are deterministic regardless of worker order.
+pub fn parallel<T: Worker + Shareable + std.Clone>(input: [frames.Frame], branches: [Branch<T>], direction: frames.Direction, capacity: u64) -> Batch
+    needs { std.tasks.Tasks } {
+    let routes = branches.to_vec()
+    let result = Batch { outputs: [], events: [] }
+    let indices: Vec<u64> = []
+    for i in 0..branches.len() {
+        indices.push(i)
+        result.outputs.push([])
+    }
+    let begin = 0u64
+    while begin < input.len() {
+        let remaining = input.len() - begin
+        let size = if capacity == 0 { 1u64 } else if capacity > remaining { remaining } else { capacity }
+        let part = input[begin..begin + size].to_vec()
+        let chunks = std.tasks.par_map(routes) { route =>
+            evaluate(route, part, direction)
+        }
+        for i in indices {
+            for frame in chunks[i] { result.outputs[i].push(frame.clone()) }
+            for j in 0..branches[i].stages.len() {
+                let stage = if direction == .Downstream { j } else { branches[i].stages.len() - 1 - j }
+                result.events.push(StageEvent { branch: i, stage, count: size })
+            }
+        }
+        begin += size
+    }
+    result
+}
+
+priv fn evaluate<T: Worker>(branch: Branch<T>, part: Vec<frames.Frame>, direction: frames.Direction) -> Vec<frames.Frame> {
+    let current = part.clone()
+    for j in 0..branch.stages.len() {
+        let k = if direction == .Downstream { j } else { branch.stages.len() - 1 - j }
+        let stage = branch.stages[k]
+        for i in 0..current.len() {
+            if current[i] is .Start | .Cancel | .Interrupt | .End { continue }
+            let next = stage.apply(current[i], direction).clone()
+            current[i] = next
+        }
+    }
+    current
+}

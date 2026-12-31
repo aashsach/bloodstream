@@ -1,0 +1,126 @@
+namespace realtime
+
+priv struct Config {
+    key: str
+    transcribe: bool = false
+    model: str = "gpt-realtime-2.1"
+    voice: str = "marin"
+    vad: str = "server_vad"
+    stt: str = "gpt-live-transcribe"
+    limit: u64 = 0
+    port: u16 = 0
+    threshold: u64 = 600
+    silence: u64 = 25
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(value) { return value.clone() }
+    fallback.clone()
+}
+
+priv fn valid_model(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 45 || b == 46 || b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        return false
+    }
+    true
+}
+
+priv fn config(transcribe: bool, simulate: bool) -> Config needs { std.sys.Env } fails { services.Failure } {
+    let port: u16 = if simulate { std.num.parse_u16(setting("BLOODSTREAM_REALTIME_FIXTURE_PORT", "")) ?? 0 } else { 0 }
+    if simulate && port == 0 { fail services.Failure { reason: "simulation needs a loopback fixture port" } }
+    let key = if simulate { "dummy" } else { setting("OPENAI_API_KEY", "") }
+    if key.is_empty() { fail services.Failure { reason: "set OPENAI_API_KEY for Realtime" } }
+    let limit = try { std.num.parse_u64(setting("BLOODSTREAM_MAX_TURNS", "0"))? } catch {
+        _ => fail services.Failure { reason: "invalid BLOODSTREAM_MAX_TURNS" },
+    }
+    let c = Config {
+        key, transcribe, port, limit,
+        threshold: std.num.parse_u64(setting("BLOODSTREAM_VAD_THRESHOLD", "600")) ?? 0,
+        silence: std.num.parse_u64(setting("BLOODSTREAM_VAD_END_FRAMES", "25")) ?? 0,
+        model: setting("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1"),
+        voice: setting("OPENAI_REALTIME_VOICE", "marin"),
+        vad: setting("OPENAI_REALTIME_VAD", "server_vad"),
+        stt: setting("OPENAI_REALTIME_STT_MODEL", "gpt-live-transcribe"),
+    }
+    if transcribe && (c.threshold == 0 || c.threshold > 32768 || c.silence == 0 || c.silence > 500) {
+        fail services.Failure { reason: "invalid local VAD settings" }
+    }
+    if !transcribe && (!valid_model(c.model) || (c.vad != "server_vad" && c.vad != "semantic_vad")) {
+        fail services.Failure { reason: "invalid Realtime model or VAD type" }
+    }
+    c
+}
+
+priv fn path(c: Config) -> str {
+    if c.transcribe { "/v1/realtime?intent=transcription" } else { "/v1/realtime?model=${c.model}" }
+}
+
+priv fn update(c: Config) -> str {
+    let format = r#"{"type":"audio/pcm","rate":24000}"#
+    let msg = r#"{"type":"session.update","session":{"#
+    if c.transcribe {
+        msg.push(r#""type":"transcription","audio":{"input":{"format":"#)
+        msg.push(format)
+        msg.push(r#","turn_detection":null,"transcription":{"model":"#)
+        msg.push(std.json.encode(c.stt))
+        msg.push("}}}}}")
+    } else {
+        msg.push(r#""type":"realtime","output_modalities":["audio"],"instructions":"Give short spoken answers. Let the user interrupt.","audio":{"input":{"format":"#)
+        msg.push(format)
+        msg.push(r#","turn_detection":{"type":"#)
+        msg.push(std.json.encode(c.vad))
+        msg.push(r#","create_response":true,"interrupt_response":true}},"output":{"format":"#)
+        msg.push(format)
+        msg.push(r#","voice":"#)
+        msg.push(std.json.encode(c.voice))
+        msg.push("}}}}")
+    }
+    msg
+}
+
+priv fn append_audio(clip: frames.Audio) -> str fails { services.Failure } {
+    let pcm = audio.resample(clip, 24000)?
+    let data = std.enc.base64_str(pcm.pcm, .Standard)
+    "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$data\"}"
+}
+
+priv fn truncate_event(item: str, index: u64, played_bytes: u64) -> str {
+    let id = std.json.encode(item)
+    "{\"type\":\"conversation.item.truncate\",\"item_id\":$id,\"content_index\":$index,\"audio_end_ms\":${played_bytes / 48}}"
+}
+
+priv enum Event {
+    Ready, Speech, Created(str), Done { id: str, status: str },
+    Audio { id: str, item: str, index: u64, pcm: Vec<u8> },
+    Caption { item: str, text: str, final: bool }, Other
+}
+
+priv fn parse(message: str) -> Event fails { std.json.Bad, services.Failure, std.Malformed } {
+    let root = std.json.Cursor.new(message)
+    let kind = root.field("type")?.as_str()?
+    match kind {
+        "session.updated" => .Ready,
+        "input_audio_buffer.speech_started" => .Speech,
+        "response.created" => .Created(root.field("response")?.field("id")?.as_str()?),
+        "response.done" => {
+            let r = root.field("response")?
+            .Done { id: r.field("id")?.as_str()?, status: r.field("status")?.as_str()? }
+        },
+        "response.output_audio.delta" => {
+            let pcm = std.enc.base64_decode_vec(root.field("delta")?.as_str()?, .Standard)?
+            if pcm.is_empty() || pcm.len() % 2 != 0 { fail services.Failure { reason: "invalid Realtime PCM" } }
+            .Audio { id: root.field("response_id")?.as_str()?, item: root.field("item_id")?.as_str()?,
+                index: root.field("content_index")?.as_u64()?, pcm }
+        },
+        "conversation.item.input_audio_transcription.delta" => .Caption {
+            item: root.field("item_id")?.as_str()?, text: root.field("delta")?.as_str()?, final: false },
+        "conversation.item.input_audio_transcription.completed" => .Caption {
+            item: root.field("item_id")?.as_str()?, text: root.field("transcript")?.as_str()?, final: true },
+        "conversation.item.input_audio_transcription.failed" => fail services.Failure { reason: "Realtime transcription failed" },
+        "error" => fail services.Failure { reason: "Realtime API error, check model, VAD, voice and quota" },
+        _ => .Other,
+    }
+}

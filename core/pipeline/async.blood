@@ -1,0 +1,48 @@
+namespace pipeline
+
+/// Connect an input channel to an output channel with one task per Worker.
+/// Both endpoints are borrowed and closed on return. The caller releases them.
+/// The producer and consumer must run concurrently with this pump.
+pub fn pump<T: Worker + Shareable>(stages: [T], direction: frames.Direction,
+    input: std.sync.Channel<frames.Frame>, output: std.sync.Channel<frames.Frame>, capacity: u64)
+    needs { std.tasks.Tasks } {
+    let limit = if capacity == 0 { 1u64 } else { capacity }
+    connect(stages, direction, input, output, limit, stages.len())
+}
+
+priv fn connect<T: Worker + Shareable>(stages: [T], direction: frames.Direction,
+    input: std.sync.Channel<frames.Frame>, output: std.sync.Channel<frames.Frame>, capacity: u64, count: u64)
+    needs { std.tasks.Tasks } {
+    if count <= 1 {
+        process_stage(stages, direction, input, input, output, 0)
+        return
+    }
+    let link = std.sync.Channel.new<frames.Frame>(capacity)
+    defer std.sync.Channel.release(move link)
+    scope {
+        let upstream = fork { connect(stages, direction, input, link, capacity, count - 1) }
+        process_stage(stages, direction, input, link, output, count - 1)
+        std.tasks.Task.join_ok(move upstream)
+    }
+}
+
+priv fn process_stage<T: Worker>(stages: [T], direction: frames.Direction,
+    source: std.sync.Channel<frames.Frame>,
+    input: std.sync.Channel<frames.Frame>, output: std.sync.Channel<frames.Frame>, index: u64) {
+    defer std.sync.Channel.close(output)
+    defer std.sync.Channel.close(input)
+    // If a middle worker cancels, also wake the first worker, which may
+    // be waiting on an idle source rather than sending into its next link.
+    defer std.sync.Channel.close(source)
+    loop {
+        let frame = try { input.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let result = if stages.is_empty() || frame is .Start | .Cancel | .Interrupt | .End {
+            move frame
+        } else {
+            let k = if direction == .Downstream { index } else { stages.len() - 1 - index }
+            stages[k].apply(frame, direction)
+        }
+        let terminal = result is .Cancel | .End
+        if output.send(move result) is .Err(_) || terminal { break }
+    }
+}

@@ -1,25 +1,23 @@
 Package {
     name: "bloodstream"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodstream.main"
+    src: "app"
     ffi: Ffi {
         symbols: [
+            "bloodstream_rt_connect", "bloodstream_rt_send", "bloodstream_rt_receive", "bloodstream_rt_close",
             "bloodstream_post", "bloodstream_begin", "bloodstream_poll", "bloodstream_cancel",
             "bloodstream_record", "bloodstream_play",
             "bloodstream_duplex_open", "bloodstream_duplex_read", "bloodstream_duplex_write",
             "bloodstream_duplex_pending", "bloodstream_duplex_interrupt", "bloodstream_duplex_close",
-            "bloodstream_duplex_stopping"
+            "bloodstream_duplex_stopping", "bloodstream_duplex_queued"
         ]
-        common: Link { c_sources: ["services/openai/post.c", "transports/local/device.c"], libs: ["curl"] }
+        common: Link { c_sources: ["app/realtime/socket.c", "app/services/openai/post.c", "app/transports/local/device.c"], libs: ["curl"] }
         macos: Link { frameworks: ["AudioToolbox"] }
     }
     deps: [
+        Dep { name: "voicecore", source: .Path { path: "core" }, caps: [.Scheduler] }
         Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    ]
-    grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

@@ -4,7 +4,7 @@
 
 Run `blood build` in the repository root first.
 
-Choose a server below, then connect from another terminal. Each process serves one client and exits
+Choose a server below, then connect from another terminal. By default each process serves one client and exits
 on disconnect. Set `BLOODSTREAM_PORT` to change port 8765.
 
 | Command | Behavior |
@@ -25,6 +25,14 @@ uv run --no-project --with 'websockets>=15' python examples/turn.py input.wav ec
 uv run --no-project --with 'websockets>=15' python examples/turn.py input.wav reply.wav
 ```
 
+## Concurrent sessions
+
+Use `./bloodstream stream-mock --serve` or `./bloodstream stream-openai --serve` for a persistent listener. Each session gets separate history, VAD, provider handles and output pacing. A slow handshake expires after five seconds and an idle client after 180 seconds. The default cap of 64 includes pending handshakes. Set `BLOODSTREAM_MAX_SESSIONS` from 1 to 1024. Clients at capacity may receive HTTP 503.
+
+Set `BLOODSTREAM_TOKEN` to require an `Authorization: Bearer <token>` upgrade header. The optional bridges read the same environment variable. The simple WAV example assumes unauthenticated loopback. A streaming listener handles `GET /healthz` without a token and returns only `ok`. Use a persistent listener for health probes.
+
+For external access read the [deployment guide](deploy.md). Use `BLOODSTREAM_JSON_LOGS=1` for [structured turn summaries](telemetry.md).
+
 ## Live provider
 
 Bloodstream reads the process environment. To use a local file, copy
@@ -37,9 +45,9 @@ in `.env`. Run from the project root in Bash or Zsh.
 
 The subshell keeps the settings local to this run. Git ignores `.env`.
 This mode sends audio, transcripts and conversation history to the provider
-and can incur charges. Any local process able to connect can initiate requests.
+and can incur charges. By default, any local process able to connect can initiate requests.
 Use on a trusted machine. The server binds to IPv4 loopback and rejects browser
-Origin headers. It has no application authentication.
+Origin headers. Configure a bearer token on shared machines.
 
 | Environment variable | Default |
 |---|---|
@@ -121,3 +129,14 @@ do not reuse input IDs. The sample WAV client uses raw mode only.
 In streaming modes, tagged mono PCM16 input at 8–48 kHz is resampled per
 message to 16 kHz. Use fixed 20 ms messages to keep sample counts exact.
 The server accepts audio and interruption envelopes and sends 24 kHz PCM16.
+
+## Interoperability checks
+
+The suite needs uv, permission to bind loopback ports and a Pipecat checkout under `pipecat/`. If you already have that checkout, skip the clone and confirm its revision before comparing results.
+
+```sh
+git clone --revision=efd3772d365f3e1d06d6aafbbe68ed603c2232a9 https://github.com/pipecat-ai/pipecat.git pipecat
+uv run --no-project --with protobuf --with 'websockets>=15' python -B examples/check_loopback.py
+```
+
+Once dependencies are cached, add `--offline` after `uv run`.

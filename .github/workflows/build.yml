@@ -1,0 +1,87 @@
+name: Build and verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libdigest-sha-perl
+      - name: Install pinned Blood toolchain
+        run: |
+          sh ops/compiler.sh "$RUNNER_TEMP/compiler"
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - name: Native tests and release build
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood build --release
+          ./bloodstream demo
+          cc -std=c11 -pthread app/transports/local/ring_test.c -o "$RUNNER_TEMP/ring"
+          "$RUNNER_TEMP/ring"
+      - name: Verify streaming, authentication and provider protocols
+        run: |
+          for suite in sessions streaming providers realtime; do
+            uv run --no-project --python 3.12 --with websockets==15.0.1 python -B "examples/check_$suite.py"
+          done
+      - if: matrix.target == 'linux-x86_64'
+        name: Verify optional bridges, signal processing and telemetry
+        run: |
+          uv run --project bridges --locked --all-extras --python 3.12 python -B -m unittest -v bridges.test_transports
+          uv run --no-project --python 3.12 --with-requirements dsp/requirements.txt python dsp/test_dsp.py
+          uv run --no-project --python 3.12 --with opentelemetry-exporter-otlp-proto-http python ops/check_telemetry.py
+      - name: Package executable
+        run: |
+          tar czf bloodstream-${{ matrix.target }}.tar.gz bloodstream README.md PIPECAT-LICENSE .env.example docs
+          shasum -a 256 bloodstream-*.tar.gz > bloodstream-${{ matrix.target }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodstream-${{ matrix.target }}
+          path: |
+            bloodstream-*.tar.gz
+            bloodstream-*.sha256
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t bloodstream:test .
+      - run: docker run --rm --network none bloodstream:test demo
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [native, container]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c ./*.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*.tar.gz ./*.sha256

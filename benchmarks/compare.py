@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -68,31 +69,78 @@ async def turn(ws):
     first = await receive(ws)
     delay = (time.perf_counter_ns() - start) / 1e6
     frames = first, await receive(ws), await receive(ws)
+    complete = (time.perf_counter_ns() - start) / 1e6
     if frames != EXPECTED:
         raise AssertionError(f"unexpected mock wire sequence {describe(frames)}")
-    return frames, delay
+    return delay, complete
 
 
 def describe(frames):
     return [f"PCM[{len(f)}]" if isinstance(f, bytes) else f for f in frames]
 
 
+EMPTY = ("error: empty turn",)
+# Name, messages to send without waiting, exact wire replies. These traces
+# exercise framing and turn state independently of timed request/response.
+MOCK_CASES = (
+    ("empty", ("turn_end",), EMPTY),
+    ("interrupt", (PCM, "interrupt", "turn_end"), EMPTY),
+    ("double_interrupt", (*PACKETS, "interrupt", "interrupt", "turn_end"), EMPTY),
+    ("recover", (PCM, "interrupt", b"\x01\x00", "turn_end"), EXPECTED),
+    ("empty_after_reply", ("turn_end",), EMPTY),
+    ("long_turn", (*PACKETS * 25, "turn_end"), EXPECTED),
+    ("queued_turns", (PCM, "turn_end", PACKETS[0], "turn_end"), EXPECTED * 2),
+)
+
+
+async def exchange(ws, name, messages, expected):
+    for message in messages:
+        await ws.send(message)
+    replies = []
+    for index, value in enumerate(expected):
+        frame = await receive(ws)
+        if frame != value:
+            raise AssertionError(
+                f"{name} frame {index} mismatch: got {describe([frame])}, expected {describe([value])}"
+            )
+        replies.append(frame)
+    return tuple(replies)
+
+
+async def split_echo(ws, engine):
+    # Pipecat coalesces packets in the output transport. Keep the observed
+    # message sizes as evidence and compare actual ordered samples.
+    for packet in PACKETS:
+        await ws.send(packet)
+    joined = bytearray()
+    lengths = []
+    while len(joined) < len(PCM):
+        frame = await receive(ws)
+        if not isinstance(frame, bytes) or not frame or len(frame) % 2:
+            raise AssertionError(f"{engine}: invalid split echo frame")
+        lengths.append(len(frame))
+        joined.extend(frame)
+    if joined != PCM:
+        raise AssertionError(f"{engine}: split echo changed samples")
+    return lengths
+
+
 async def differential(engine, binary):
+    traces = {}
     async with server(engine, binary, "echo") as (ws, _):
-        await ws.send(PCM)
-        echo = await receive(ws), await receive(ws)
-        if echo != (PCM[:1280], PCM[1280:]):
-            raise AssertionError(f"{engine}: echo content or order changed")
+        chunks = PCM[:1280], PCM[1280:]
+        traces["echo"] = await exchange(ws, "echo", [PCM], chunks)
+        traces["echo_burst"] = await exchange(ws, "echo_burst", chunks[::-1], chunks[::-1])
+        lengths = await split_echo(ws, engine)
     async with server(engine, binary, "mock") as (ws, _):
-        await ws.send(PCM)
-        await ws.send("interrupt")
-        await ws.send("turn_end")
-        empty = await receive(ws)
-        if empty != "error: empty turn":
-            raise AssertionError(f"{engine}: interruption didn't clear input")
-        one, _ = await turn(ws)
-        two, _ = await turn(ws)
-    return {"echo": echo, "interrupt": (empty,), "two_turns": one + two}
+        for name, messages, expected in MOCK_CASES:
+            traces[name] = await exchange(ws, f"{engine}/{name}", messages, expected)
+        one = await exchange(ws, "turn_one", (*PACKETS, "turn_end"), EXPECTED)
+        two = await exchange(ws, "turn_two", (*PACKETS, "turn_end"), EXPECTED)
+        traces["two_turns"] = one + two
+        # A final sentinel catches delayed extra output from the preceding turns.
+        await exchange(ws, "final_empty", ("turn_end",), EMPTY)
+    return traces, lengths
 
 
 def cpu(proc):
@@ -112,10 +160,12 @@ async def trial(engine, binary, count, turns):
         await asyncio.sleep(0.12)
         initial = [cpu(p) for p in servers]
         first_audio_ms = []
+        turn_done_ms = []
         for _ in range(turns):
             start = time.perf_counter()
             results = await asyncio.gather(*(turn(ws) for ws in sockets))
-            first_audio_ms.extend(delay for _, delay in results)
+            first_audio_ms.extend(first for first, _ in results)
+            turn_done_ms.extend(done for _, done in results)
             await asyncio.sleep(max(0, 0.12 - (time.perf_counter() - start)))
         elapsed = sum(cpu(p) - start for p, start in zip(servers, initial))
         rss = sum(p.memory_info().rss for p in servers)
@@ -123,6 +173,7 @@ async def trial(engine, binary, count, turns):
             "engine": engine,
             "sessions": count,
             "ttfa_ms": first_audio_ms,
+            "turn_done_ms": turn_done_ms,
             "server_cpu_ms_per_turn": 1000 * elapsed / (turns * count),
             "server_rss_mib": rss / (1024 * 1024),
         }
@@ -134,8 +185,11 @@ def summarize(samples):
         groups.setdefault((row["sessions"], row["engine"]), []).append(row)
     for (count, engine), group in sorted(groups.items()):
         delays = sorted(x for row in group for x in row["ttfa_ms"])
+        done = sorted(x for row in group for x in row["turn_done_ms"])
         yield {
             "engine": engine,
+            "done_median_ms": round(statistics.median(done), 3),
+            "done_p95_ms": round(done[math.ceil(0.95 * len(done)) - 1], 3),
             "sessions": count,
             "turns": len(delays),
             "ttfa_median_ms": round(statistics.median(delays), 3),
@@ -160,23 +214,31 @@ async def main():
     if min(args.trials, args.turns, *args.sessions) < 1:
         parser.error("all counts must be positive")
     binary = args.binary.resolve(strict=True)
-    actual = await differential("bloodstream", binary)
+    split = {}
+    actual, split["bloodstream"] = await differential("bloodstream", binary)
     binaries = {"bloodstream": binary, "pipecat": None}
     if args.flowcat:
         binaries["flowcat"] = args.flowcat.resolve(strict=True)
     engines = tuple(binaries)
+    digests = {
+        engine: hashlib.sha256((path or HERE / "pipecat_reference.py").read_bytes()).hexdigest()
+        for engine, path in binaries.items()
+    }
     for engine in engines[1:]:
-        reference = await differential(engine, binaries[engine])
+        reference, split[engine] = await differential(engine, binaries[engine])
         if actual != reference:
             raise AssertionError(f"Bloodstream and {engine} traces differ")
     report = {
         "platform": platform.platform(),
+        "executable_or_script_sha256": digests,
         "python": platform.python_version(),
         "versions": {name: version(name) for name in ("pipecat-ai", "websockets", "psutil")},
+        "split_echo_packet_bytes": split,
         "traces": {k: describe(v) for k, v in actual.items()},
         "samples": [],
     }
     print("Differential passed for", ", ".join(engines), report["traces"], flush=True)
+    print("Split echo packet bytes (identical samples)", split, flush=True)
     if not args.check_only:
         for count in args.sessions:
             for i in range(args.trials):

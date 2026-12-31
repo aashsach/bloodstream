@@ -1,0 +1,37 @@
+namespace realtime
+
+test "Realtime updates set 24 kHz PCM and quote the chosen voice" {
+    let c = Config { key: "unused", voice: "test\"voice" }
+    let message = update(c)
+    let session = std.json.Cursor.new(message).field("session")?
+    let input = session.field("audio")?.field("input")?
+    let output = session.field("audio")?.field("output")?
+    assert input.field("turn_detection")?.field("type")?.as_str()? == "server_vad"
+    assert input.field("format")?.field("rate")?.as_u64()? == 24000
+    assert output.field("voice")?.as_str()? == c.voice
+    assert !valid_model("model&user=other")
+    assert !valid_model("bad\r\n")
+}
+
+test "Realtime audio rejects malformed base64, incomplete PCM and service errors" {
+    let msg = r#"{"type":"response.output_audio.delta","response_id":"r","item_id":"i","content_index":0,"delta":""#
+    for invalid in ["!", "AA==", ""] {
+        let event = parse("$msg$invalid\"}") ?? .Other
+        assert event is .Other
+    }
+    let event = parse("${msg}AQI=\"}")?
+    assert event is .Audio { .. }
+    if event is .Audio { id, item, index, pcm } {
+        assert id == "r" && item == "i" && index == 0
+        assert pcm.len() == 2 && pcm[0] == 1 && pcm[1] == 2
+    }
+    assert (parse(r#"{"type":"error"}"#) ?? .Speech) is .Speech
+}
+
+test "barge in truncates at the last complete played millisecond" {
+    let event = truncate_event("item", 3, 1007)
+    let msg = std.json.Cursor.new(event)
+    assert msg.field("audio_end_ms")?.as_u64()? == 20
+    assert msg.field("content_index")?.as_u64()? == 3
+    assert msg.field("item_id")?.as_str()? == "item"
+}

@@ -1,0 +1,107 @@
+namespace local
+
+/// One polling owner per device. Capture and playback run independently.
+pub service Duplex {
+    fn start() fails { services.Failure }
+    fn capture_frame() -> Option<frames.Audio> fails { services.Failure }
+    fn enqueue(data: [u8]) -> bool fails { services.Failure }
+    fn queued_bytes() -> u64
+    fn playing() -> bool fails { services.Failure }
+    fn discard() fails { services.Failure }
+    fn stop_requested() -> bool
+    fn finish()
+}
+
+pub fn open() needs { Duplex } fails { services.Failure } { Duplex.start()? }
+pub fn close() needs { Duplex } { Duplex.finish() }
+pub fn read() -> Option<frames.Audio> needs { Duplex } fails { services.Failure } { Duplex.capture_frame()? }
+pub fn queued_bytes() -> u64 needs { Duplex } { Duplex.queued_bytes() }
+pub fn pending() -> bool needs { Duplex } fails { services.Failure } { Duplex.playing()? }
+pub fn interrupt() needs { Duplex } fails { services.Failure } { Duplex.discard()? }
+pub fn stopping() -> bool needs { Duplex } { Duplex.stop_requested() }
+
+/// Return false when the output queue is full. The caller retains the unplayed frame.
+pub fn write(clip: frames.Audio) -> bool needs { Duplex } fails { services.Failure } {
+    if clip.rate == 0 || clip.pcm.len() > clip.rate.to_u64() * 2 {
+        fail services.Failure { reason: "local output chunks must be at most one second" }
+    }
+    if clip.rate == 24000 && audio.valid(clip) { return Duplex.enqueue(clip.pcm)? }
+    let converted = audio.resample(clip, 24000)?
+    Duplex.enqueue(converted.pcm)?
+}
+
+pub layer AudioQueue: Duplex needs { Hardware } {
+    fn start() fails { services.Failure } {
+        let code = Hardware.duplex_open()
+        if code != 0 { fail services.Failure { reason: "cannot open macOS audio devices ($code), check microphone permission" } }
+    }
+    fn capture_frame() -> Option<frames.Audio> fails { services.Failure } {
+        let pcm = Vec.filled<u8>(640, 0)
+        let code = Hardware.duplex_read(mut pcm.items.slice_mut(0, 640))
+        if code == 0 { return .None }
+        if code != 1 { fail services.Failure { reason: "microphone capture failed ($code)" } }
+        .Some(frames.Audio { pcm })
+    }
+    fn enqueue(data: [u8]) -> bool fails { services.Failure } {
+        let code = Hardware.duplex_write(data)
+        if code < 0 { fail services.Failure { reason: "speaker submission failed ($code)" } }
+        code == 1
+    }
+    fn queued_bytes() -> u64 { Hardware.duplex_queued() }
+    fn playing() -> bool fails { services.Failure } {
+        let code = Hardware.duplex_pending()
+        if code < 0 { fail services.Failure { reason: "speaker queue unavailable" } }
+        code != 0
+    }
+    fn discard() fails { services.Failure } {
+        if Hardware.duplex_interrupt() != 0 { fail services.Failure { reason: "cannot reset speaker queue" } }
+    }
+    fn stop_requested() -> bool { Hardware.duplex_stopping() != 0 }
+    fn finish() { Hardware.duplex_close() }
+}
+
+/// One capture tick advances 20 ms of simulated speaker time.
+pub service PlaybackLog {
+    fn submitted_bytes() -> u64
+    fn discarded_bytes() -> u64
+}
+
+@derive(Copy) priv struct Simulation {
+    index: u64 = 0
+    queued: u64 = 0
+    total: u64 = 0
+    discarded: u64 = 0
+}
+
+pub layer Simulated(move input: Vec<frames.Audio>): Duplex, PlaybackLog {
+    let state: std.sync.Shared<std.sync.Mutex<Simulation>> = std.sync.Shared.new_mutex(Simulation {})
+    fn start() {
+        state.with_mutex { mut s => s = Simulation {} }
+    }
+    fn capture_frame() -> Option<frames.Audio> {
+        let index = state.with_mutex { mut s =>
+            s.queued = if s.queued > 960 { s.queued - 960 } else { 0u64 }
+            let i = s.index
+            if i < input.len() { s.index += 1 }
+            i
+        }
+        input.get_cloned(index)
+    }
+    fn enqueue(data: [u8]) -> bool {
+        state.with_mutex { mut s =>
+            if s.queued + data.len() > 48000 { false }
+            else {
+                s.total += data.len()
+                s.queued += data.len()
+                true
+            }
+        }
+    }
+    fn queued_bytes() -> u64 { state.with_mutex { mut s => s.queued } }
+    fn playing() -> bool { state.with_mutex { mut s => s.queued != 0 } }
+    fn discard() { state.with_mutex { mut s => s.discarded += s.queued; s.queued = 0 } }
+    fn stop_requested() -> bool { state.with_mutex { mut s => s.index == input.len() && s.queued == 0 } }
+    fn finish() { state.with_mutex { mut s => s.queued = 0 } }
+    fn submitted_bytes() -> u64 { state.with_mutex { mut s => s.total } }
+    fn discarded_bytes() -> u64 { state.with_mutex { mut s => s.discarded } }
+}

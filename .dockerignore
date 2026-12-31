@@ -1,0 +1,9 @@
+**
+!ops/compiler.sh
+!package.blood
+!package.lock
+!workspace.blood
+!app/
+!app/**
+!core/
+!core/**

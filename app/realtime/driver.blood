@@ -1,0 +1,228 @@
+namespace realtime
+pub extern service Socket {
+    fn connect(port: u16) -> i32 = "bloodstream_rt_connect"
+    fn send(data: [u8]) -> i32 = "bloodstream_rt_send"
+    fn receive(mut data: [u8]) -> i32 = "bloodstream_rt_receive"
+    fn close() = "bloodstream_rt_close"
+}
+
+priv struct Playback {
+    id: str = ""
+    item: str = ""
+    index: u64 = 0
+    done: bool = false
+    submitted: u64 = 0
+    pcm: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { services.Failure } {
+    let b: Vec<u8> = std.sys.Random.bytes(4) ?? []
+    if b.len() != 4 { fail services.Failure { reason: "WebSocket masking failed" } }
+    [b[0], b[1], b[2], b[3]]
+}
+
+priv fn client(c: Config) -> http.WsClient needs { std.sys.Random } fails { services.Failure, http.WsError } {
+    let b: Vec<u8> = std.sys.Random.bytes(16) ?? []
+    if b.len() != 16 { fail services.Failure { reason: "WebSocket nonce failed" } }
+    let nonce = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+    let host = if c.port == 0 { "api.openai.com" } else { "127.0.0.1:${c.port}" }
+    http.WsClient.connect(host, path(c), nonce, [("Authorization", "Bearer ${c.key}")], .None, http.WsClientConfig {})?
+}
+
+priv fn capture(mut ws: http.WsClient, mut vad: audio.Vad, transcribe: bool, clip: frames.Audio)
+    needs { std.sys.Random } fails { services.Failure, http.WsError } {
+    if !transcribe {
+        ws.send_text(append_audio(clip)?, mask()?)?
+        return
+    }
+    match vad.push(clip)? {
+        .Quiet => (),
+        .Start(data) => ws.send_text(append_audio(data)?, mask()?)?,
+        .Speech(data) => ws.send_text(append_audio(data)?, mask()?)?,
+        .End(data) => {
+            ws.send_text(append_audio(data)?, mask()?)?
+            ws.send_text(r#"{"type":"input_audio_buffer.commit"}"#, mask()?)?
+        },
+    }
+}
+
+priv fn output(mut p: Playback, simulated: bool) -> bool needs { local.Duplex } fails { services.Failure } {
+    if !p.pcm.is_empty() && (simulated || local.queued_bytes() < 9600) {
+        let n = if p.pcm.len() > 960 { 960u64 } else { p.pcm.len() }
+        if simulated || local.write(frames.Audio { pcm: p.pcm.view_of()[0..n].to_vec(), rate: 24000 })? {
+            p.pcm.consume(n)
+            p.submitted += n
+        }
+    }
+    p.done && p.pcm.is_empty() && (simulated || !local.pending()?)
+}
+
+priv fn handle(mut ws: http.WsClient, mut p: Playback, event: Event, simulated: bool, mut completed: u64)
+    needs { std.sys.Random, std.sys.Stdio, local.Duplex } fails { services.Failure, http.WsError } {
+    match event {
+        .Speech => {
+            let queued = if simulated { 0u64 } else { local.queued_bytes() }
+            if !simulated { local.interrupt()? }
+            if !p.item.is_empty() {
+                let played = if p.submitted >= queued { p.submitted - queued } else { 0u64 }
+                ws.send_text(truncate_event(p.item, p.index, played), mask()?)?
+            }
+            p = Playback {}
+        },
+        .Created(id) => {
+            if !p.id.is_empty() { fail services.Failure { reason: "overlapping Realtime responses" } }
+            p = Playback { id: id.clone() }
+        },
+        .Audio { id, item, index, pcm } => {
+            if id != p.id || p.done { return }
+            if p.item.is_empty() { p.item = item.clone(); p.index = index }
+            if p.item != item || p.index != index || p.pcm.len() + pcm.len() > 4194304 {
+                fail services.Failure { reason: "unsupported Realtime audio output" }
+            }
+            p.pcm.push_bytes(pcm)
+        },
+        .Done { id, status } => {
+            if id != p.id { return }
+            if status == "cancelled" {
+                if !simulated { local.interrupt()? }
+                p = Playback {}
+            } else if status == "completed" && !p.item.is_empty() {
+                p.done = true
+            } else {
+                fail services.Failure { reason: "Realtime response failed or returned no audio" }
+            }
+        },
+        .Caption { item, text, final } => {
+            let kind = if final { "final" } else { "delta" }
+            std.sys.Stdio.eprintln("$kind ${std.json.encode(item)} ${std.json.encode(text)}")
+            if final { completed += 1 }
+        },
+        _ => (),
+    }
+}
+
+priv fn attempt(c: Config, mut completed: u64) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex }
+    fails { services.Failure, http.WsError } {
+    let simulated = c.port != 0
+    let ws = client(c)?
+    let result = Socket.connect(c.port)
+    if result == -2 { fail services.Failure { reason: "Realtime server TLS verification failed" } }
+    if result != 0 { return false }
+    defer Socket.close()
+    let ready = false
+    defer { if ready && !simulated { local.close() } }
+    let p = Playback {}
+    let vad = audio.Vad.new(c.threshold, c.silence)
+    let start = std.sys.Clock.now()
+    let last = start
+    let ping = start
+    let sent = start
+    let next = start
+    let tick = 0u64
+    let buf = Vec.filled<u8>(16384, 0)
+    loop {
+        let now = std.sys.Clock.now()
+        if (!ready && now - start > 10000000000) || now - last > 45000000000 { return false }
+        if ready && !simulated && local.stopping() { break }
+        if ready && now - ping > 15000000000 {
+            ws.send_ping([], mask()?)?
+            ping = now
+        }
+        if ws.has_tx() {
+            let n = Socket.send(ws.tx_view())
+            if n < 0 { return false }
+            if n == 0 && now - sent > 5000000000 { return false }
+            if n > 0 { ws.consume_tx(n.to_u64()); sent = now }
+        } else { sent = now }
+        let count = Socket.receive(mut buf.items.slice_mut(0, 16384))
+        if count < 0 { return false }
+        if count > 0 {
+            last = now
+            let events: Vec<http.WsEvent> = []
+            ws.receive(buf[0..count.to_u64()], mut events)?
+            for event in events {
+                match event {
+                    .Opened { .. } => ws.send_text(update(c), mask()?)?,
+                    .Message(.Text(text)) => {
+                        let ev = try { parse(text)? } catch {
+                            services.Failure { reason } => fail services.Failure { reason },
+                            _ => fail services.Failure { reason: "invalid Realtime event" },
+                        }
+                        if ev is .Ready && !ready {
+                            if !simulated { local.open()? }
+                            ready = true
+                            std.sys.Stdio.eprintln("Realtime session ready")
+                        } else if ready {
+                            handle(mut ws, mut p, ev, simulated, mut completed)?
+                        }
+                    },
+                    .Closed(_) => { return false },
+                    _ => (),
+                }
+            }
+            while ws.has_pending_reply() { let _ok = ws.encode_next_reply(mask()?) }
+        }
+        if ready {
+            if output(mut p, simulated)? {
+                completed += 1
+                std.sys.Stdio.eprintln("Realtime played ${p.submitted} bytes")
+                p = Playback {}
+            }
+            if c.limit > 0 && completed >= c.limit { break }
+            if ws.tx_view().len() > 262144 { return false }
+            if ws.tx_view().len() < 131072 {
+                if simulated {
+                    if now >= next {
+                        let level: u8 = if tick % 50 < 6 { 9 } else { 0 }
+                        capture(mut ws, mut vad, c.transcribe, frames.Audio { pcm: Vec.filled<u8>(640, level) })?
+                        tick += 1
+                        next = now + 20000000
+                    }
+                } else if local.read()? is .Some(clip) {
+                    capture(mut ws, mut vad, c.transcribe, clip)?
+                }
+            }
+        }
+        if count == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }) }
+    }
+    ws.close(.NoStatus, mask()?)?
+    let _sent = Socket.send(ws.tx_view())
+    true
+}
+
+@derive(Copy)
+pub struct Options {
+    transcribe: bool = false
+    simulate: bool = false
+}
+
+/// Run until Ctrl-C or the turn limit. Simulation uses only synthetic
+/// audio and a dummy key on loopback, and never opens a local device.
+pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex } fails { services.Failure } {
+    try {
+        let c = config(options.transcribe, options.simulate)?
+        let completed = 0u64
+        for retry in 0..3u64 {
+            if retry > 0 {
+                std.sys.Stdio.eprintln("Realtime disconnected, opening a fresh session")
+                std.sys.Clock.sleep(std.time.Duration { ns: retry.to_i64() * 250000000 })
+            }
+            let finished = try { attempt(c, mut completed)? } catch {
+                services.Failure { reason } => fail services.Failure { reason },
+                http.WsError.BadUpgrade { status, .. } => {
+                    if status < 500 { fail services.Failure { reason: "Realtime upgrade failed (HTTP $status)" } }
+                    false
+                },
+                _ => fail services.Failure { reason: "invalid Realtime WebSocket exchange" },
+            }
+            if finished { return }
+        }
+        fail services.Failure { reason: "Realtime unavailable after three attempts" }
+    } catch {
+        services.Failure { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            fail services.Failure { reason }
+        },
+    }
+}

@@ -26,3 +26,8 @@
 # Rust benchmark reference and build output
 /flowcat/
 /benchmarks/flowcat/target/
+
+# Python bridge and validation environments
+__pycache__/
+.venv/
+.ruff_cache/
