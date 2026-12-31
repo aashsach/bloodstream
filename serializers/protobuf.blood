@@ -1,0 +1,94 @@
+// Wire schema from Pipecat frames.proto, see PIPECAT-LICENSE.
+namespace serializers
+
+@derive(Eq, Show)
+pub struct Packet {
+    id: u64 = 0
+    name: str = ""
+    frame: frames.Frame
+}
+
+pub fn encode(packet: Packet) -> Vec<u8> fails { services.Failure } {
+    let body = proto.Writer.new()
+    let outer = proto.Writer.new()
+    if !(packet.frame is .Message(_)) {
+        if packet.id != 0 { body.uint64(1, packet.id) }
+        if !packet.name.is_empty() { body.string(2, packet.name) }
+    }
+    match packet.frame {
+        .Audio(a) => {
+            body.bytes(3, a.pcm)
+            body.uint32(4, a.rate)
+            body.uint32(5, a.channels)
+            if a.pts is .Some(t) { body.present_uint64(6, t) }
+            outer.present_bytes(2, proto.Writer.finish(move body))
+        },
+        .Text(s) => {
+            body.string(3, s)
+            outer.present_bytes(1, proto.Writer.finish(move body))
+        },
+        .Transcript { text, user, timestamp } => {
+            body.string(3, text)
+            body.string(4, user)
+            body.string(5, timestamp)
+            outer.present_bytes(3, proto.Writer.finish(move body))
+        },
+        .Message(s) => {
+            body.string(1, s)
+            outer.present_bytes(4, proto.Writer.finish(move body))
+        },
+        .Interrupt => outer.present_bytes(5, proto.Writer.finish(move body)),
+        _ => fail services.Failure { reason: "unsupported wire frame" },
+    }
+    proto.Writer.finish(move outer)
+}
+
+priv fn parse(kind: u32, data: [u8]) -> Packet fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let packet = Packet { frame: .Interrupt }
+    let clip = frames.Audio { pcm: [], rate: 0, channels: 0 }
+    let text = ""
+    let user = ""
+    let timestamp = ""
+    while r.next(data)? is .Some(f) {
+        let n = f.number()
+        if kind == 4 {
+            if n == 1 { text = r.string(data, f)? }
+        } else if n == 1 { packet.id = r.uint64(data, f)? }
+        else if n == 2 { packet.name = r.string(data, f)? }
+        else if kind == 2 {
+            match n {
+                3 => { clip.pcm = r.bytes(data, f)? },
+                4 => { clip.rate = r.uint32(data, f)? },
+                5 => { clip.channels = r.uint32(data, f)? },
+                6 => { clip.pts = .Some(r.uint64(data, f)?) },
+                _ => (),
+            }
+        } else if n == 3 && (kind == 1 || kind == 3) { text = r.string(data, f)? }
+        else if kind == 3 && n == 4 { user = r.string(data, f)? }
+        else if kind == 3 && n == 5 { timestamp = r.string(data, f)? }
+    }
+    packet.frame = match kind {
+        1 => .Text(text),
+        2 => .Audio(clip),
+        3 => .Transcript { text, user, timestamp },
+        4 => .Message(text),
+        _ => .Interrupt,
+    }
+    packet
+}
+
+priv fn unpack(data: [u8]) -> Option<Packet> fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let result: Option<Packet> = .None
+    while r.next(data)? is .Some(f) {
+        if f.number() <= 5 { result = .Some(parse(f.number(), r.bytes_view(data, f)?)?) }
+    }
+    result
+}
+
+pub fn decode(data: [u8]) -> Packet fails { services.Failure } {
+    let result = unpack(data) ?? Option.None
+    if result is .Some(packet) { return packet.clone() }
+    fail services.Failure { reason: "invalid protobuf frame" }
+}

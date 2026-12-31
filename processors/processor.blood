@@ -1,0 +1,24 @@
+namespace processors
+
+@derive(Copy)
+pub enum Stage {
+    STT, LLM, TTS,
+    Map(fn(frames.Frame, frames.Direction) -> frames.Frame)
+}
+
+pub fn Stage.apply(stage: Stage, frame: frames.Frame, direction: frames.Direction, mut history: Vec<services.Message>) -> frames.Frame
+    needs { services.STTService, services.LLMService, services.TTSService } fails { services.Failure } {
+    if stage is .Map(f) { return f(frame, direction).clone() }
+    if direction == .Upstream { return frame.clone() }
+    match (stage, frame) {
+        (.STT, .Audio(a)) => .Transcript { text: services.STTService.transcribe(a)? },
+        (.LLM, .Transcript { text, .. }) => {
+            history.push(services.Message { role: "user", content: text.clone() })
+            let answer = services.LLMService.reply(history)?
+            history.push(services.Message { role: "assistant", content: answer.clone() })
+            .Text(answer)
+        },
+        (.TTS, .Text(text)) => .Audio(services.TTSService.speak(text)?),
+        _ => frame.clone(),
+    }
+}

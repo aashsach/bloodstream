@@ -1,0 +1,20 @@
+namespace audio
+
+test "WAV contains correct rate and PCM" {
+    let data = wav(frames.Audio { pcm: [1, 2, 3, 4] })?
+    assert data.len() == 48
+    assert std.bytes.load_u32_le(data, 4) == 40
+    assert std.bytes.load_u32_le(data, 24) == 16000
+    assert std.bytes.load_u32_le(data, 40) == 4
+    assert data[44] == 1 && data[47] == 4
+}
+
+test "40 ms output chunks preserve the tail and timestamps" {
+    let a = frames.Audio { pcm: Vec.filled<u8>(1922, 0), rate: 24000, pts: .Some(0) }
+    assert chunk(a, 0).pcm.len() == 1920
+    let tail = chunk(a, 1920)
+    assert tail.pcm.len() == 2
+    assert tail.pts == .Some(40000000)
+    assert !valid(frames.Audio { pcm: [0] })
+    assert !valid(frames.Audio { pcm: [0, 0], channels: 2 })
+}

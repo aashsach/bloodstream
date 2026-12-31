@@ -1,0 +1,19 @@
+namespace frames
+
+@derive(Eq, Show)
+pub struct Audio {
+    pcm: Vec<u8>
+    rate: u32 = 16000
+    channels: u32 = 1
+    pts: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub enum Frame {
+    Start, End, Cancel, Interrupt, TurnEnd,
+    Audio(Audio), Text(str), Transcript { text: str, user: str = "", timestamp: str = "" },
+    Message(str), Error(str)
+}
+
+@derive(Copy, Eq)
+pub enum Direction { Downstream, Upstream }

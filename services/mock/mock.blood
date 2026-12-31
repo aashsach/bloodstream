@@ -1,0 +1,22 @@
+namespace mock
+
+pub layer Speech(move transcript: str): services.STTService {
+    fn transcribe(_audio: frames.Audio) -> str { transcript.clone() }
+}
+pub layer Chat(move response: str): services.LLMService {
+    fn reply(_history: Vec<services.Message>) -> str { response.clone() }
+}
+pub layer Voice(move fixture: frames.Audio): services.TTSService {
+    fn speak(_text: str) -> frames.Audio { fixture.clone() }
+}
+
+/// Quiet 500 Hz triangle wave for the local speaker check, 240 ms at 24 kHz.
+pub fn beep() -> frames.Audio {
+    let data = std.bytes.Bytes.new()
+    for i in 0..5760u64 {
+        let phase = (i + 12) % 48
+        let level = if phase < 24 { phase } else { 48 - phase }
+        data.push_u16_le(((65536 + level * 128 - 1536) % 65536).to_u16())
+    }
+    frames.Audio { pcm: std.bytes.Bytes.into_vec(move data), rate: 24000 }
+}

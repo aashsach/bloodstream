@@ -1,0 +1,54 @@
+namespace bloodstream
+
+priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(value) { return value.clone() }
+    fallback.clone()
+}
+
+priv fn demo() needs { std.tasks.Tasks, std.sys.Stdio, services.STTService, services.LLMService, services.TTSService }
+    fails { std.sys.IoError } {
+    let p = pipeline.voice()
+    let input: Vec<frames.Frame> = [.Start, .Audio(frames.Audio { pcm: [0, 0] }), .End]
+    let output = memory.run(mut p, input, 2)
+    for message in p.history { std.sys.Stdio.write_out("${message.role}: ${message.content}\n")? }
+    if output[1] is .Audio(a) { std.sys.Stdio.write_out("${a.pcm.len()} bytes at ${a.rate} Hz\n")? }
+}
+
+pub fn main() fails { std.sys.IoError, services.Failure } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if args.is_empty() { "demo" } else { args[0].clone() }
+        let port = std.num.parse_u16(env("BLOODSTREAM_PORT", "8765")) ?? 8765
+        let config = websocket.Config { port, echo: mode == "echo", protobuf: args.contains("--protobuf") }
+        if mode == "openai" {
+            let defaults = openai.Config { key: env("OPENAI_API_KEY", "") }
+            if defaults.key.is_empty() { fail services.Failure { reason: "set OPENAI_API_KEY" } }
+            let c = openai.Config {
+                base: env("OPENAI_BASE_URL", defaults.base),
+                stt: env("OPENAI_STT_MODEL", defaults.stt),
+                llm: env("OPENAI_LLM_MODEL", defaults.llm),
+                tts: env("OPENAI_TTS_MODEL", defaults.tts),
+                voice: env("OPENAI_VOICE", defaults.voice),
+                ..defaults
+            }
+            provide { openai.Curl, openai.Speech(c.clone()), openai.Chat(c.clone()), openai.Voice(c.clone()) } {
+                websocket.serve(config)?
+            }
+        } else {
+            let device = mode == "local" || mode == "local-echo"
+            let fixture = if device { mock.beep() } else { frames.Audio { pcm: Vec.filled<u8>(3840, 0), rate: 24000 } }
+            provide { std.tasks.PoolTasks, mock.Speech("Hello"), mock.Chat("Hello from Bloodstream"), mock.Voice(fixture) } {
+                if mode == "demo" { demo()? }
+                else if device {
+                    provide { local.Hardware, local.DefaultDevice } {
+                        std.sys.Stdio.write_out("Recording three seconds on the default microphone, then playing back locally.\n")?
+                        let history = local.run(mode == "local-echo")?
+                        for message in history { std.sys.Stdio.write_out("${message.role}: ${message.content}\n")? }
+                    }
+                }
+                else if mode == "echo" || mode == "mock" { websocket.serve(config)? }
+                else { fail services.Failure { reason: "usage: bloodstream [demo|local|local-echo|echo|mock|openai] [--protobuf]" } }
+            }
+        }
+    }
+}

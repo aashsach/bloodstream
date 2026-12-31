@@ -1,0 +1,34 @@
+namespace audio
+
+pub const MAX_INPUT: u64 = 1920000
+
+pub fn valid(a: frames.Audio) -> bool {
+    a.channels == 1 && (a.rate == 16000 || a.rate == 24000) &&
+        !a.pcm.is_empty() && a.pcm.len() % 2 == 0
+}
+
+pub fn wav(a: frames.Audio) -> Vec<u8> fails { services.Failure } {
+    if !valid(a) || a.pcm.len() > MAX_INPUT { fail services.Failure { reason: "invalid PCM" } }
+    let data = std.bytes.Bytes.new()
+    data.push_str("RIFF")
+    data.push_u32_le(a.pcm.len().to_u32() + 36)
+    data.push_str("WAVEfmt ")
+    data.push_u32_le(16)
+    data.push_u16_le(1)
+    data.push_u16_le(1)
+    data.push_u32_le(a.rate)
+    data.push_u32_le(a.rate * 2)
+    data.push_u16_le(2)
+    data.push_u16_le(16)
+    data.push_str("data")
+    data.push_u32_le(a.pcm.len().to_u32())
+    data.push_bytes(a.pcm)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+pub fn chunk(a: frames.Audio, offset: u64) -> frames.Audio {
+    let size = a.rate.to_u64() * 2 / 25
+    let end = if offset + size < a.pcm.len() { offset + size } else { a.pcm.len() }
+    let pts: Option<u64> = if a.pts is .Some(t) { Option.Some(t.wrapping_add(offset * 500000000 / a.rate.to_u64())) } else { Option.None }
+    frames.Audio { pcm: a.pcm.slice(offset, end), rate: a.rate, pts }
+}

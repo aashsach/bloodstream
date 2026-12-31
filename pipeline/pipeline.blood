@@ -1,0 +1,39 @@
+namespace pipeline
+
+@derive(Copy, Eq)
+pub enum State { Ready, Running, Closed }
+
+pub struct Pipeline {
+    stages: Vec<processors.Stage>
+    history: Vec<services.Message> = []
+    state: State = .Ready
+}
+
+pub fn voice() -> Pipeline { Pipeline { stages: [.STT, .LLM, .TTS] } }
+
+pub fn Pipeline.process(mut p: Pipeline, frame: frames.Frame, direction: frames.Direction) -> frames.Frame
+    needs { services.STTService, services.LLMService, services.TTSService } {
+    if p.state == .Closed { return .Error("session closed") }
+    if frame is .Start {
+        if p.state != .Ready { return .Error("already started") }
+        p.state = .Running
+    } else if p.state != .Running {
+        return .Error("start required")
+    }
+    if frame is .Cancel | .End { p.state = .Closed }
+    let previous = p.history.len()
+    let current = frame.clone()
+    for i in 0..p.stages.len() {
+        let index = if direction == .Downstream { i } else { p.stages.len() - i - 1 }
+        current = try {
+            p.stages[index].apply(current, direction, mut p.history)?
+        } catch {
+            services.Failure { reason } => frames.Frame.Error(reason),
+        }
+        if current is .Error(_) {
+            p.history = p.history.slice(0, previous)
+            break
+        }
+    }
+    current
+}

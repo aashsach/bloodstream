@@ -1,0 +1,19 @@
+Package {
+    name: "bloodstream"
+    version: "0.1.0"
+    entry: "bloodstream.main"
+    ffi: Ffi {
+        symbols: ["bloodstream_post", "bloodstream_record", "bloodstream_play"]
+        common: Link { c_sources: ["services/openai/post.c", "transports/local/device.c"], libs: ["curl"] }
+        macos: Link { frameworks: ["AudioToolbox"] }
+    }
+    deps: [
+        Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

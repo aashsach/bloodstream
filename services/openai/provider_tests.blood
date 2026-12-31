@@ -1,0 +1,26 @@
+namespace openai
+
+test "extract provider text and reject invalid JSON or empty choices" {
+    assert response(r#"{"text":"hello"}"#, false)? == "hello"
+    assert response(r#"{"choices":[{"message":{"content":"world"}}]}"#, true)? == "world"
+    assert (response("not JSON", false) ?? "failed") == "failed"
+    assert (response(r#"{"choices":[]}"#, true) ?? "failed") == "failed"
+}
+
+priv fn error_for(code: i32) -> str {
+    try { status(code)?; "" } catch { services.Failure { reason } => reason }
+}
+
+test "provider failure classification" {
+    assert error_for(200) == ""
+    assert error_for(401) == "authentication failed"
+    assert error_for(429) == "rate limited"
+    assert error_for(-28) == "provider timeout"
+    assert error_for(500).contains("500")
+}
+
+test "plaintext endpoints restricted to the loopback fixture" {
+    assert allowed_base("http://127.0.0.1:8000/v1")
+    assert !allowed_base("http://127.0.0.1:80@example.org/v1")
+    assert !allowed_base("http://example.org")
+}

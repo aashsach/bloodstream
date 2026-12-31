@@ -1,0 +1,18 @@
+namespace serializers
+
+test "Pipecat wire metadata and optional zero timestamp" {
+    let a = frames.Audio { pcm: [1, 2], pts: .Some(0) }
+    let packet = Packet { id: 12, name: "mic", frame: .Audio(a) }
+    assert decode(encode(packet)?)? == packet
+    assert decode(encode(Packet { frame: .Interrupt })?)?.frame == .Interrupt
+    let text = Packet { frame: .Text("hi") }
+    let expected: Vec<u8> = [10, 4, 26, 2, 104, 105]
+    assert encode(text)? == expected
+    assert decode(expected)? == text
+}
+
+test "malformed protobuf fails" {
+    let fallback = Packet { frame: .Error("bad") }
+    assert (decode([18, 255]) ?? fallback.clone()) == fallback
+    assert (decode([]) ?? fallback.clone()) == fallback
+}

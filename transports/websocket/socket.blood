@@ -1,0 +1,58 @@
+namespace websocket
+
+priv fn header(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let span = http.header(rx, head, name) ?? std.bytes.Span { off: 0, len: 0 }
+    let start = span.off.to_u64()
+    std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
+}
+
+priv fn upgrade(rx: [u8]) -> str fails { services.Failure } {
+    let bad = services.Failure { reason: "invalid WebSocket upgrade" }
+    let h = try { http.parse_head(rx, rx.len())? } catch { _ => fail bad.clone() }
+    if h.method != .Get || !h.is_upgrade() || h.chunked || h.content_length != 0 ||
+        h.upgrade_protocol(rx) != .Some("websocket") || header(rx, h, "sec-websocket-version") != "13" ||
+        !header(rx, h, "origin").is_empty() { fail bad.clone() }
+    let key = header(rx, h, "sec-websocket-key")
+    let bytes = std.enc.base64_decode_vec(key, .Standard) ?? []
+    if bytes.len() != 16 { fail bad }
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
+}
+
+priv fn handshake(fd: std.os.Fd, mut rx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+    let end: u64 = 4
+    while rx.len() < 16384 {
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { break }
+        while end <= rx.len() && end <= 16384 {
+            if std.bytes.load_u32_le(rx, end - 4) == 0x0a0d0a0d {
+                let reply = upgrade(rx.view_of()[0..end])?
+                std.sys.Net.send(fd, reply)?
+                rx.consume(end)
+                return
+            }
+            end += 1
+        }
+    }
+    fail services.Failure { reason: "incomplete or oversized handshake" }
+}
+
+priv fn send(fd: std.os.Fd, opcode: u8, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = http.ws_encode_frame(true, opcode, data, .None)
+    std.sys.Net.send(fd, wire)?
+}
+
+priv fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame>
+    needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+    loop {
+        match http.ws_decode_frame(rx, audio.MAX_INPUT + 1024) {
+            .Incomplete => {
+                if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { return .None }
+            },
+            .Frame { frame, consumed } => {
+                if !frame.masked || !frame.fin { fail services.Failure { reason: "expected masked, unfragmented frame" } }
+                rx.consume(consumed)
+                return .Some(frame.clone())
+            },
+            _ => fail services.Failure { reason: "bad WebSocket frame" },
+        }
+    }
+}

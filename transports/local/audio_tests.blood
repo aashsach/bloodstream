@@ -1,0 +1,49 @@
+namespace local
+
+priv layer Fixture(move echo: bool): Device {
+    fn capture() -> frames.Audio { frames.Audio { pcm: [12, 34] } }
+    fn play(clip: frames.Audio) {
+        if echo {
+            assert clip == frames.Audio { pcm: [12, 34] }
+        } else {
+            assert clip == mock.beep()
+            assert clip.rate == 24000 && clip.pcm.len() == 11520
+            assert clip.pcm[3] != 0 || clip.pcm[2] != 0
+        }
+    }
+}
+
+test "local mock turn routes the synthesized reply to speakers" {
+    provide { Fixture(false), mock.Speech("hello"), mock.Chat("hi"), mock.Voice(mock.beep()) } {
+        let history = run(false)?
+        assert history.len() == 2
+        assert history[0].content == "hello" && history[1].content == "hi"
+    }
+}
+
+test "local echo preserves microphone samples without provider calls" {
+    provide { Fixture(true), mock.Speech("hello"), mock.Chat("hi"), mock.Voice(mock.beep()) } {
+        assert run(true)?.is_empty()
+    }
+}
+
+priv layer Broken(move mic: bool): Device {
+    fn capture() -> frames.Audio fails { services.Failure } {
+        if mic { fail services.Failure { reason: "mic" } }
+        frames.Audio { pcm: [0, 0] }
+    }
+    fn play(_clip: frames.Audio) fails { services.Failure } {
+        fail services.Failure { reason: "speaker" }
+    }
+}
+
+test "device failures propagate and cancel the turn" {
+    provide { mock.Speech("hello"), mock.Chat("hi"), mock.Voice(mock.beep()) } {
+        for mic in [true, false] {
+            provide { Broken(mic) } {
+                let error = try { let _history = run(false)?; "" } catch { services.Failure { reason } => reason }
+                assert error == (if mic { "mic" } else { "speaker" })
+            }
+        }
+    }
+}

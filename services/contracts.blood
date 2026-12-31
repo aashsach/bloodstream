@@ -1,0 +1,17 @@
+namespace services
+
+@derive(std.Json, Eq)
+pub struct Message { role: str, content: str }
+
+@derive(Show, Eq)
+pub struct Failure { reason: str }
+
+pub service STTService {
+    fn transcribe(audio: frames.Audio) -> str fails { Failure }
+}
+pub service LLMService {
+    fn reply(history: Vec<Message>) -> str fails { Failure }
+}
+pub service TTSService {
+    fn speak(text: str) -> frames.Audio fails { Failure }
+}

@@ -1,0 +1,85 @@
+namespace openai
+
+pub extern service Curl {
+    fn post(url: [u8], auth: [u8], body: [u8], model: [u8], mut output: [u8], mut used: u64) -> i32 = "bloodstream_post"
+}
+
+pub struct Config {
+    key: str
+    base: str = "https://api.openai.com/v1"
+    stt: str = "whisper-1"
+    llm: str = "gpt-4.1-mini"
+    tts: str = "gpt-4o-mini-tts"
+    voice: str = "alloy"
+}
+
+priv fn status(code: i32) fails { services.Failure } {
+    if code >= 200 && code < 300 { return }
+    let reason = match code {
+        401 | 403 => "authentication failed",
+        429 => "rate limited",
+        -28 => "provider timeout",
+        -23 => "response too large",
+        _ => "provider request failed ($code)",
+    }
+    fail services.Failure { reason }
+}
+
+priv fn allowed_base(base: str) -> bool {
+    if base.starts_with("https://") { return true }
+    let prefix = "http://127.0.0.1:"
+    if !base.starts_with(prefix) { return false }
+    let parts = base.split("/")
+    parts.len() >= 3 && (std.num.parse_u16(parts[2].replace("127.0.0.1:", "")) ?? 0) > 0
+}
+
+priv fn post(c: Config, path: str, body: [u8], model: str) -> Vec<u8>
+    needs { Curl } fails { services.Failure } {
+    if c.key.is_empty() || !allowed_base(c.base) {
+        fail services.Failure { reason: "missing API key or invalid endpoint" }
+    }
+    let size: u64 = if path == "/audio/speech" { 8388608 } else { 1048576 }
+    let buf = Vec.filled<u8>(size, 0)
+    let used: u64 = 0
+    let code = Curl.post("${c.base}$path", "Authorization: Bearer ${c.key}", body, model, mut buf.items.slice_mut(0, size), mut used)
+    status(code)?
+    buf.slice(0, used)
+}
+
+priv fn parse(data: [u8], chat: bool) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    if chat { return root.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? }
+    root.field("text")?.as_str()?
+}
+
+priv fn response(data: [u8], chat: bool) -> str fails { services.Failure } {
+    let text = parse(data, chat) ?? ""
+    if text.trim().is_empty() { fail services.Failure { reason: "empty or malformed provider response" } }
+    text
+}
+
+@derive(std.Json)
+priv struct ChatRequest { model: str, messages: Vec<services.Message> }
+@derive(std.Json)
+priv struct SpeechRequest { model: str, voice: str, input: str, response_format: str = "pcm" }
+
+pub layer Speech(move c: Config): services.STTService needs { Curl } {
+    fn transcribe(clip: frames.Audio) -> str fails { services.Failure } {
+        let data = post(c, "/audio/transcriptions", audio.wav(clip)?, c.stt)?
+        response(data, false)?
+    }
+}
+pub layer Chat(move c: Config): services.LLMService needs { Curl } {
+    fn reply(history: Vec<services.Message>) -> str fails { services.Failure } {
+        let body = std.json.encode(ChatRequest { model: c.llm.clone(), messages: history.clone() })
+        response(post(c, "/chat/completions", body, "")?, true)?
+    }
+}
+pub layer Voice(move c: Config): services.TTSService needs { Curl } {
+    fn speak(text: str) -> frames.Audio fails { services.Failure } {
+        let body = std.json.encode(SpeechRequest { model: c.tts.clone(), voice: c.voice.clone(), input: text.clone() })
+        let clip = frames.Audio { pcm: post(c, "/audio/speech", body, "")?, rate: 24000 }
+        if !audio.valid(clip) { fail services.Failure { reason: "invalid speech response" } }
+        clip
+    }
+}

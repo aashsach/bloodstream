@@ -1,0 +1,81 @@
+namespace memory
+
+/// A bounded FIFO. Closing input still allows the consumer to drain pending frames.
+pub linear struct Transport {
+    priv queue: std.sync.Channel<frames.Frame>
+}
+
+pub fn Transport.new(capacity: u64) -> Transport {
+    let limit = if capacity == 0 { 1u64 } else { capacity }
+    Transport { queue: std.sync.Channel.new<frames.Frame>(limit) }
+}
+
+pub fn Transport.release(move t: Transport) {
+    let Transport { queue } = move t
+    std.sync.Channel.release(move queue)
+}
+
+/// A false return means full or closed. Cancel and interrupt skip queued media.
+pub fn Transport.offer(t: Transport, frame: frames.Frame) -> bool {
+    if t.queue.is_closed() { return false }
+    if frame is .Cancel | .Interrupt {
+        let start = false
+        while t.queue.try_recv() is .Ok(item) {
+            if item is .Start { start = true }
+        }
+        if start && !(t.queue.try_send(.Start) is .Ok(_)) { return false }
+    }
+    if !(t.queue.try_send(frame.clone()) is .Ok(_)) { return false }
+    if frame is .End | .Cancel { std.sync.Channel.close(t.queue) }
+    true
+}
+
+pub fn Transport.drain(t: Transport, mut p: pipeline.Pipeline) -> Vec<frames.Frame>
+    needs { services.STTService, services.LLMService, services.TTSService } {
+    let output: Vec<frames.Frame> = []
+    while t.queue.try_recv() is .Ok(frame) {
+        output.push(p.process(frame, .Downstream))
+    }
+    output
+}
+
+/// Stream a finite input batch through a bounded channel with a scoped producer.
+pub fn run(mut p: pipeline.Pipeline, input: Vec<frames.Frame>, capacity: u64) -> Vec<frames.Frame>
+    needs { std.tasks.Tasks, services.STTService, services.LLMService, services.TTSService } {
+    // In a finite batch all media before the last interruption is still pending.
+    let skip: u64 = 0
+    for i in 0..input.len() {
+        if input[i] is .Cancel | .Interrupt { skip = i }
+        if input[i] is .Cancel | .End { break }
+    }
+    let t = Transport.new(capacity)
+    let count: u64 = 0
+    for frame in input {
+        if count < skip && !(frame is .Start) { count += 1; continue }
+        if !t.offer(frame) { break }
+        count += 1
+    }
+    if count == input.len() || t.queue.is_closed() {
+        let ready = t.drain(mut p)
+        Transport.release(move t)
+        return ready
+    }
+    let Transport { queue } = move t
+    defer std.sync.Channel.release(move queue)
+    let output: Vec<frames.Frame> = []
+    scope {
+        let producer = fork {
+            for frame in input[count..input.len()] {
+                if queue.send(frame.clone()) is .Err(_) { break }
+                if frame is .Cancel | .End { break }
+            }
+            std.sync.Channel.close(queue)
+        }
+        loop {
+            let frame = try { queue.recv()? } catch { std.sync.ChannelClosed {} => break }
+            output.push(p.process(frame, .Downstream))
+        }
+        std.tasks.Task.join_ok(move producer)
+    }
+    output
+}

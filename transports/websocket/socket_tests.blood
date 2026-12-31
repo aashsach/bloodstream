@@ -1,0 +1,15 @@
+namespace websocket
+
+test "RFC 6455 accept key and browser origin rejection" {
+    let headers = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    assert upgrade("${headers}\r\n")?.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert (upgrade("${headers}Origin: https://example.org\r\n\r\n") ?? "") == ""
+    assert (upgrade("bad") ?? "") == ""
+}
+
+test "raw input and controls stay separate" {
+    let raw = http.WsFrame { opcode: 2, fin: true, payload: [0, 1] }
+    let control = http.WsFrame { opcode: 1, fin: true, payload: std.bytes.of_str("turn_end") }
+    assert incoming(raw, false)? == .Audio(frames.Audio { pcm: [0, 1] })
+    assert incoming(control, false)? == .TurnEnd
+}
