@@ -1,3 +1,11 @@
+Third-party notices for Bloodstream
+===================================
+
+Pipecat (https://github.com/pipecat-ai/pipecat)
+
+The following terms apply to material adapted from Pipecat, including
+the frames.proto wire schema used in app/serializers/protobuf.blood.
+
 BSD 2-Clause License
 
 Copyright (c) 2024–2026, Daily

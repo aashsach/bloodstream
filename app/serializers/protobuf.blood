@@ -1,4 +1,4 @@
-// Wire schema from Pipecat frames.proto, see PIPECAT-LICENSE.
+// Wire schema from Pipecat frames.proto, see THIRD_PARTY_NOTICES.
 namespace serializers
 
 @derive(Eq, Show)

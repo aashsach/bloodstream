@@ -14,7 +14,7 @@ RUN blood check && blood test && blood build --release && ./bloodstream demo
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/bloodstream /usr/local/bin/bloodstream
-COPY LICENSE PIPECAT-LICENSE /usr/share/doc/bloodstream/
+COPY LICENSE THIRD_PARTY_NOTICES /usr/share/doc/bloodstream/
 USER 65532:65532
 EXPOSE 8765
 ENTRYPOINT ["/usr/local/bin/bloodstream"]

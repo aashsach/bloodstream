@@ -221,4 +221,4 @@ Found a dropped frame, delayed reply or unexpected interruption? [Report a repro
 
 ---
 
-Bloodstream is released under the [MIT License](LICENSE). Adapted upstream material, including the Protobuf wire schema, retains its [BSD 2-Clause notice](PIPECAT-LICENSE).
+Bloodstream is released under the [MIT License](LICENSE). Adapted upstream material, including the Protobuf wire schema, retains its [BSD 2-Clause notice](THIRD_PARTY_NOTICES).
