@@ -1,0 +1,106 @@
+namespace openai
+
+// Keep provider-specific envelopes out of the flow graph. Only the schema
+// is embedded JSON. Call arguments are JSON encoded as a string on the wire.
+@derive(std.Json)
+priv struct FlowDefinition {
+    name: str
+    description: str
+    @std.Json(raw) parameters: str
+}
+
+@derive(std.Json)
+priv struct FlowTool {
+    @std.Json(rename: "type") kind: str = "function"
+    function: FlowDefinition
+}
+
+@derive(std.Json)
+priv struct FlowFunction { name: str, arguments: str }
+
+@derive(std.Json)
+priv struct FlowCall {
+    id: str
+    @std.Json(rename: "type") kind: str
+    function: FlowFunction
+}
+
+@derive(std.Json)
+priv struct FlowMessage {
+    role: str
+    content: Option<str> = .None
+    @std.Json(omit_empty) tool_calls: Vec<FlowCall> = []
+    @std.Json(omit_empty) tool_call_id: str = ""
+}
+
+@derive(std.Json)
+priv struct FlowRequest {
+    model: str
+    messages: Vec<FlowMessage> = []
+    @std.Json(omit_empty) tools: Vec<FlowTool> = []
+    @std.Json(omit_empty) parallel_tool_calls: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct FlowChoice { message: FlowMessage, finish_reason: str }
+
+@derive(std.Json)
+priv struct FlowResponse { choices: Vec<FlowChoice> }
+
+priv fn flow_body(model: str, request: flows.Request) -> str fails { services.Failure } {
+    let body = FlowRequest { model: model.clone() }
+    body.messages.push(FlowMessage { role: "system", content: .Some(request.prompt.clone()) })
+    for entry in request.history {
+        let message = FlowMessage { role: entry.role.clone(), tool_call_id: entry.call_id.clone() }
+        if entry.call is .Some(call) {
+            message.tool_calls.push(FlowCall {
+                id: call.id.clone(), kind: "function",
+                function: FlowFunction { name: call.name.clone(), arguments: call.arguments.clone() }
+            })
+        } else {
+            message.content = .Some(entry.content.clone())
+        }
+        body.messages.push(message)
+    }
+    for tool in request.tools {
+        if !flows.is_object(tool.parameters) { fail services.Failure { reason: "invalid flow tool schema" } }
+        body.tools.push(FlowTool { function: FlowDefinition {
+            name: tool.name.clone(), description: tool.description.clone(), parameters: tool.parameters.clone()
+        } })
+    }
+    if !body.tools.is_empty() { body.parallel_tool_calls = .Some(false) }
+    std.json.encode(body)
+}
+
+priv fn flow_reply(data: [u8]) -> flows.Reply fails { services.Failure } {
+    let response = try { std.json.decode_bytes<FlowResponse>(data)? } catch {
+        std.json.Bad { .. } => fail services.Failure { reason: "malformed flow completion" },
+    }
+    if response.choices.len() != 1 || response.choices[0].message.role != "assistant" {
+        fail services.Failure { reason: "expected one assistant message" }
+    }
+    let choice = response.choices[0]
+    let calls = choice.message.tool_calls
+    if calls.is_empty() && choice.finish_reason == "stop" {
+        if choice.message.content is .Some(text) {
+            if !text.trim().is_empty() { return .Text(text.clone()) }
+        }
+    }
+    if calls.len() == 1 && choice.finish_reason == "tool_calls" {
+        let call = calls[0]
+        if call.kind == "function" && !call.id.trim().is_empty() &&
+            !call.function.name.trim().is_empty() && flows.is_object(call.function.arguments) {
+            return .Invoke(flows.Call {
+                id: call.id.clone(), name: call.function.name.clone(), arguments: call.function.arguments.clone()
+            })
+        }
+    }
+    fail services.Failure { reason: "expected complete text or one function call" }
+}
+
+pub layer FlowChat(move c: Config): flows.Model needs { Curl } {
+    fn complete(request: flows.Request) -> flows.Reply fails { services.Failure } {
+        let body = flow_body(c.llm, request)?
+        flow_reply(post(standard(c, "/chat/completions", body, "", JSON)?)?)?
+    }
+}

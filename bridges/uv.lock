@@ -328,7 +328,7 @@ wheels = [
 
 [[package]]
 name = "bloodstream-bridges"
-version = "0.2.0"
+version = "0.3.0"
 source = { virtual = "." }
 dependencies = [
     { name = "audioop-lts", marker = "python_full_version >= '3.13'" },

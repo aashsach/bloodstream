@@ -9,7 +9,7 @@ test -x bloodstream
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
-git archive -o "$stage/source.tar" HEAD -- README.md CONTRIBUTING.md PIPECAT-LICENSE .env.example \
+git archive -o "$stage/source.tar" HEAD -- README.md CONTRIBUTING.md LICENSE PIPECAT-LICENSE .env.example \
     Dockerfile .dockerignore .github/workflows/build.yml package.blood package.lock workspace.blood \
     app core docs bridges dsp ops examples benchmarks
 tar xf "$stage/source.tar" -C "$stage/$name"
@@ -20,8 +20,11 @@ tar xzf "$name.tar.gz" -C "$stage/test"
 (
     cd "$stage/test/$name"
     test ! -e .env
+    test -s LICENSE
+    test -s PIPECAT-LICENSE
     test -f bridges/realtime.py
     test -f ops/install-silero.sh
     ./bloodstream demo
+    ./bloodstream flow-demo | grep -Fx '[booked] Morning appointment booked.'
 )
 shasum -a 256 "$name.tar.gz" > "$name.sha256"

@@ -65,7 +65,34 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
         }
         let config = websocket.Config { token, persistent, external, capacity, port, echo: mode == "echo", protobuf: args.contains("--protobuf") }
         let stream = mode == "stream-openai" || mode == "stream-mock" || mode == "local-openai" || mode == "local-mock"
-        if mode == "local-realtime" || mode == "local-transcribe" {
+        if mode == "flow-demo" || mode == "flow-openai" || mode == "local-flow" {
+            try {
+                if mode == "flow-demo" {
+                    provide { booking.Script } {
+                        if args.len() == 1 { booking.conversation(["morning", "yes"])? }
+                        else { booking.conversation(args[1..args.len()])? }
+                    }
+                } else {
+                    let c = provider(false)?
+                    provide { openai.Curl, openai.FlowChat(c.clone()) } {
+                        if mode == "local-flow" {
+                            provide { openai.Speech(c.clone()), openai.Voice(c.clone()), local.Hardware, local.DefaultDevice } {
+                                booking.microphone()?
+                            }
+                        } else {
+                            if args.len() == 1 { fail services.Failure { reason: "provide one argument per turn" } }
+                            booking.conversation(args[1..args.len()])?
+                        }
+                    }
+                }
+            } catch {
+                services.Failure { reason } => {
+                    std.sys.Stdio.eprintln(reason)
+                    fail services.Failure { reason }
+                },
+                _ => ?,
+            }
+        } else if mode == "local-realtime" || mode == "local-transcribe" {
             if args.contains("--half-duplex") && args.contains("--headphones") {
                 fail services.Failure { reason: "choose either --half-duplex or --headphones" }
             }
@@ -128,7 +155,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     }
                 }
                 else if mode == "echo" || mode == "mock" { websocket.serve(config)? }
-                else { fail services.Failure { reason: "usage: bloodstream [demo|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
+                else { fail services.Failure { reason: "usage: bloodstream [demo|flow-demo|flow-openai|local-flow|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
             }
         }
     }

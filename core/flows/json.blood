@@ -1,0 +1,23 @@
+namespace flows
+
+/// Verify a complete JSON object, including nested values and any trailing bytes.
+pub fn is_object(text: str) -> bool {
+    let cursor = std.json.Cursor.new(text)
+    try {
+        if !(cursor.kind()? is .Object) { return false }
+        cursor.skip_value()?
+        cursor.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "flow objects accept only one complete JSON object" {
+    assert is_object(" {} \n")
+    assert is_object(r#"{"nested":[true,{"n":1}]}"#)
+    assert !is_object("{}{}")
+    assert !is_object("{")
+    assert !is_object("[]")
+    assert !is_object("null")
+    assert !is_object(r#"{"nested":[1,]}"#)
+}

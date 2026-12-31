@@ -2,9 +2,9 @@
 
 <img src="docs/assets/bloodstream.png" width="100%" alt="Bloodstream — red waveform and drop logo">
 
-**Build real-time voice agents in [Blood](https://github.com/anomalyco/blood).**
+**Build real-time voice agents in [Blood](https://github.com/anomalyco/blood). Inspired by [Pipecat](https://github.com/pipecat-ai/pipecat).**
 
-[Download](https://github.com/aashsach/bloodstream/releases/latest) · [Quick start](#quick-start) · [Browser playground](#browser-playground) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
+[Download](https://github.com/aashsach/bloodstream/releases/latest) · [Quick start](#quick-start) · [Flows](#conversation-flows) · [Browser playground](#browser-playground) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
 
 </div>
 
@@ -33,6 +33,22 @@ assistant: Hello from Bloodstream
 ```
 
 Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known audio buffer, so you can check the entire path down to the last sample.
+
+### Conversation flows
+
+Try a two-turn booking with [Flow Manager](docs/flows.md). The first turn picks a slot. The next turn can confirm or cancel it. The example keeps its own session state and never contacts a calendar.
+
+```sh
+./bloodstream flow-demo morning yes
+# [confirm] Confirm the morning appointment?
+# [booked] Morning appointment booked.
+
+./bloodstream flow-demo afternoon no
+# [confirm] Confirm the afternoon appointment?
+# [cancelled] Booking cancelled.
+```
+
+Use `flow-openai` for live text or `local-flow` for a microphone conversation on macOS. Both require an OpenAI key and can incur charges.
 
 ### Browser playground
 
@@ -86,6 +102,7 @@ For a live conversation, set `OPENAI_API_KEY` in a private `.env` file using the
 
 | Goal | How to run it |
 | --- | --- |
+| Route a multi-turn conversation | [Flow Manager, tool handlers and booking example](docs/flows.md) |
 | OpenAI speech-to-speech in a browser | [`playground --realtime`](docs/browser-realtime.md) |
 | OpenAI speech-to-speech on macOS | [`./bloodstream local-realtime`](docs/realtime.md) with macOS echo cancellation and optional semantic VAD |
 | Persistent transcription on macOS | [`./bloodstream local-transcribe`](docs/realtime.md#transcription) |
@@ -193,6 +210,7 @@ uv run --no-project --with 'websockets>=15' python -B examples/check_streaming.p
 uv run --no-project --with 'websockets>=15' python -B examples/check_sessions.py
 uv run --no-project --with 'websockets>=15' python -B examples/check_providers.py
 uv run --no-project --with 'websockets>=15' python -B examples/check_realtime.py
+python3 -B examples/check_flows.py
 ```
 
 See the [interoperability guide](docs/websocket.md#interoperability-checks) to run the Protobuf checks.
@@ -203,4 +221,4 @@ Found a dropped frame, delayed reply or unexpected interruption? [Report a repro
 
 ---
 
-Bloodstream adapts parts of Pipecat’s voice pipeline under its [BSD 2-Clause license](PIPECAT-LICENSE).
+Bloodstream is released under the [MIT License](LICENSE). Adapted upstream material, including the Protobuf wire schema, retains its [BSD 2-Clause notice](PIPECAT-LICENSE).

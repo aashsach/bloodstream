@@ -1,0 +1,76 @@
+namespace openai
+
+test "flow chat preserves tool calls, results and native JSON schemas" {
+    let call = flows.Call { id: "id1", name: "find", arguments: r#"{"key":"Friday"}"# }
+    let request = flows.Request {
+        prompt: "Choose a \"day\"",
+        history: [
+            flows.Entry { role: "user", content: "Friday" },
+            flows.Entry { role: "assistant", content: "", call: .Some(call) },
+            flows.Entry { role: "tool", content: "Available", call_id: "id1" },
+        ],
+        tools: [flows.Tool { name: "find", description: "Check availability" }]
+    }
+    let body = flow_body("fixture", request)?
+    let root = std.json.Cursor.new(body)
+    assert root.field("model")?.as_str()? == "fixture"
+    assert !root.field("parallel_tool_calls")?.as_bool()?
+    let tool = root.field("tools")?.index(0)?
+    assert tool.field("type")?.as_str()? == "function"
+    let function = tool.field("function")?
+    assert function.field("name")?.as_str()? == "find"
+    assert function.field("parameters")?.field("type")?.as_str()? == "object"
+    let messages = root.field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "system"
+    assert messages.index(0)?.field("content")?.as_str()? == request.prompt
+    assert messages.index(1)?.field("content")?.as_str()? == "Friday"
+    let record = messages.index(2)?.field("tool_calls")?.index(0)?
+    assert record.field("id")?.as_str()? == "id1"
+    assert record.field("function")?.field("arguments")?.as_str()? == r#"{"key":"Friday"}"#
+    assert messages.index(3)?.field("tool_call_id")?.as_str()? == "id1"
+    assert messages.index(3)?.field("content")?.as_str()? == "Available"
+}
+
+test "flow chat omits inactive tools and rejects invalid schemas" {
+    let request = flows.Request { prompt: "Hello", history: [], tools: [] }
+    let body = flow_body("fixture", request)?
+    let root = std.json.Cursor.new(body)
+    assert root.get_field("tools")? is .None
+    assert root.get_field("parallel_tool_calls")? is .None
+    request.tools.push(flows.Tool { name: "broken", description: "", parameters: "{}{}" })
+    assert (flow_body("fixture", request) ?? "failed") == "failed"
+}
+
+test "flow chat decodes plain text and one complete function call" {
+    let text = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Ready"}}]}"#
+    if flow_reply(text)? is .Text(value) {
+        assert value == "Ready"
+    } else { assert false }
+    let invoke = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"find","arguments":"{}"}}]}}]}"#
+    if flow_reply(invoke)? is .Invoke(call) {
+        assert call.id == "c1"
+        assert call.name == "find"
+        assert call.arguments == "{}"
+    } else { assert false }
+}
+
+priv fn rejected_flow_reply(data: str) -> bool {
+    try { let _ = flow_reply(data)?; false } catch { services.Failure { .. } => true }
+}
+
+test "flow chat rejects incomplete, malformed and parallel responses" {
+    assert rejected_flow_reply("invalid")
+    assert rejected_flow_reply(r#"{"choices":[]}"#)
+    assert rejected_flow_reply(r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"partial"}}]}"#)
+    assert rejected_flow_reply(r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"   "}}]}"#)
+    let prefix = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":["#
+    let call = r#"{"id":"c1","type":"function","function":{"name":"find","arguments":"{}"}}"#
+    let suffix = "]}}]}"
+    assert rejected_flow_reply("$prefix$call,$call$suffix")
+    assert rejected_flow_reply("$prefix$call$suffix".replace("{}", "[]"))
+    assert rejected_flow_reply("$prefix$call$suffix".replace("c1", ""))
+    let wrong_reason = prefix.replace(r#""finish_reason":"tool_calls""#, r#""finish_reason":"stop""#)
+    assert rejected_flow_reply("$wrong_reason$call$suffix")
+    assert rejected_flow_reply("$prefix$call$suffix".replace("assistant", "user"))
+    assert rejected_flow_reply("$prefix$call$suffix".replace("function", "custom"))
+}

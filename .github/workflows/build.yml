@@ -49,7 +49,7 @@ jobs:
           BLOODSTREAM_SILERO_DIR="$RUNNER_TEMP/silero" ./bloodstream local-mock --simulate --silero < "$RUNNER_TEMP/vowel.pcm" | grep -Fx 'completed=1'
       - name: Verify streaming, authentication and provider protocols
         run: |
-          for suite in sessions streaming providers realtime; do
+          for suite in sessions streaming providers realtime flows; do
             uv run --no-project --python 3.12 --with websockets==15.0.1 python -B "examples/check_$suite.py"
           done
       - if: matrix.target == 'linux-x86_64'

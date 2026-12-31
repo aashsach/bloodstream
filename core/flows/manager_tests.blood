@@ -1,0 +1,278 @@
+namespace flows
+
+priv fn journey() -> Graph {
+    let tool = Tool { name: "route", description: "Choose a destination" }
+    Graph { initial: "start", nodes: [
+        Node { name: "start", prompt: "Ask", tools: [tool], pre: ["one", "two"], post: ["three"] },
+        Node { name: "end", prompt: "Finish", pre: ["four"], post: ["five"], terminal: true },
+    ] }
+}
+
+priv fn record(state: Map<str, str>, name: str) -> Map<str, str> {
+    let events = state.get("events") ?? ""
+    let updated = state.clone()
+    updated.insert("events", "${events}/${name}")
+    updated
+}
+
+priv layer Trace: Handlers {
+    fn action(_node: str, name: str, state: Map<str, str>) -> Map<str, str> fails { services.Failure } {
+        if name == "break" { fail services.Failure { reason: "action failed" } }
+        record(state, name)
+    }
+
+    fn invoke(node: str, call: Call, state: Map<str, str>) -> Result fails { services.Failure } {
+        if call.arguments == r#"{"fail":true}"# { fail services.Failure { reason: "tool failed" } }
+        let result = Result { content: "done", state: record(state, "${node}.${call.name}") }
+        if call.arguments == r#"{"end":true}"# { result.next = .Some("end") }
+        if call.arguments == r#"{"missing":true}"# { result.next = .Some("missing") }
+        result
+    }
+}
+
+priv fn rejected(graph: Graph) -> bool needs { Handlers } {
+    try { let _ = start(graph)?; false } catch { services.Failure { .. } => true }
+}
+
+test "graph validates all nodes before starting a session" {
+    provide { Trace } {
+        let graph = journey()
+        assert !rejected(graph)
+        graph.initial = "other"
+        assert rejected(graph)
+        graph = journey()
+        graph.nodes[1].name = "start"
+        assert rejected(graph)
+        graph.nodes[1].name = " "
+        assert rejected(graph)
+        graph = journey()
+        graph.nodes[1].prompt = " "
+        assert rejected(graph)
+        graph = journey()
+        graph.nodes[1].post = [" "]
+        assert rejected(graph)
+        graph = journey()
+        graph.max_calls = 0
+        assert rejected(graph)
+        graph.max_calls = 65
+        assert rejected(graph)
+        graph.max_calls = 64
+        assert !rejected(graph)
+    }
+}
+
+test "tool names are unique per node and terminal nodes cannot advertise tools" {
+    provide { Trace } {
+        let graph = journey()
+        let tool = graph.nodes[0].tools[0].clone()
+        graph.nodes[1].tools.push(tool.clone())
+        assert rejected(graph)
+        graph.nodes[1].terminal = false
+        assert !rejected(graph)
+        graph.nodes[0].tools.push(tool)
+        assert rejected(graph)
+        graph = journey()
+        graph.nodes[0].tools[0].name = ""
+        assert rejected(graph)
+        graph = journey()
+        graph.nodes[0].tools[0].parameters = "[]"
+        assert rejected(graph)
+    }
+}
+
+priv layer Route: Model {
+    fn complete(request: Request) -> Reply {
+        if request.prompt == "Ask" && request.tools.len() == 1 && request.tools[0].name == "route" {
+            return .Invoke(Call { id: "a", name: "route", arguments: r#"{"end":true}"# })
+        }
+        if request.tools.is_empty() { return .Text("${request.prompt} ${request.history.len()}") }
+        .Text("unexpected node")
+    }
+}
+
+test "transition switches the prompt and tools, pairs call and result, and runs actions in order" {
+    provide { Trace, Route } {
+        let graph = journey()
+        let initial = Map.new<str, str>()
+        initial.insert("id", "first")
+        let m = start(graph, initial)?
+        initial.insert("id", "second")
+        let other = start(graph, initial)?
+        assert m.value("id") == .Some("first")
+        assert other.value("id") == .Some("second")
+        assert m.turn("go")? == "Finish 3"
+        assert m.node() == "end"
+        assert m.finished()
+        assert m.value("events") == .Some("/one/two/start.route/three/four/five")
+        let history = m.messages()
+        assert history.len() == 4
+        assert history[0].role == "user"
+        assert history[0].content == "go"
+        assert history[1].role == "assistant"
+        if history[1].call is .Some(call) {
+            assert call.id == "a"
+            assert call.name == "route"
+        } else { assert false }
+        assert history[2].role == "tool"
+        assert history[2].call_id == "a"
+        assert history[2].content == "done"
+        assert history[3].role == "assistant"
+        assert history[3].content == "Finish 3"
+        assert (m.turn("late") ?? "rejected") == "rejected"
+        assert m.messages().len() == 4
+        let closed = try { m.transition("start")?; false } catch { services.Failure { .. } => true }
+        assert closed
+        assert other.node() == "start"
+        assert !other.finished()
+        assert other.messages().is_empty()
+        assert other.value("events") == .Some("/one/two")
+    }
+}
+
+test "reset removes prior messages including tool results while retaining session state" {
+    provide { Trace, Route } {
+        let graph = journey()
+        graph.nodes[1].context = .Reset
+        let m = start(graph)?
+        assert m.turn("go")? == "Finish 0"
+        assert m.messages().len() == 1
+        assert m.messages()[0].content == "Finish 0"
+        assert m.value("events") == .Some("/one/two/start.route/three/four/five")
+    }
+}
+
+// A non-routing call appends two entries, so a fresh turn has lengths 1, 3, 5, ...
+priv layer Sequence(move first: Call, move count: u64, move repeat_id: bool): Model {
+    fn complete(request: Request) -> Reply {
+        let step = request.history.len() / 2
+        if step >= count { return .Text("ok") }
+        let call = first.clone()
+        if !repeat_id && step > 0 { call.id = "id-$step" }
+        .Invoke(call)
+    }
+}
+
+priv fn local_call() -> Call { Call { id: "first", name: "route", arguments: "{}" } }
+
+test "tool calls may stay on the node and the exact call budget permits one final reply" {
+    provide { Trace, Sequence(local_call(), 2, false) } {
+        let graph = journey()
+        graph.max_calls = 2
+        let m = start(graph)?
+        assert m.turn("check")? == "ok"
+        assert m.messages().len() == 6
+        assert m.messages()[4].call_id == "id-1"
+        assert m.node() == "start"
+        assert !m.finished()
+        assert m.value("events") == .Some("/one/two/start.route/start.route")
+        m.transition("end")?
+        assert m.node() == "end"
+        assert m.value("events") == .Some("/one/two/start.route/start.route/three/four")
+    }
+}
+
+test "over-budget and repeated tool calls abort the whole turn" {
+    let graph = journey()
+    graph.max_calls = 2
+    provide { Trace, Sequence(local_call(), 3, false) } {
+        let m = start(graph)?
+        assert (m.turn("check") ?? "rejected") == "rejected"
+        assert m.messages().is_empty()
+        assert m.value("events") == .Some("/one/two")
+    }
+    provide { Trace, Sequence(local_call(), 2, true) } {
+        let m = start(graph)?
+        assert (m.turn("check") ?? "rejected") == "rejected"
+        assert m.messages().is_empty()
+        assert m.value("events") == .Some("/one/two")
+    }
+}
+
+test "invalid calls, tool errors and missing destinations cannot advance the session" {
+    let calls = [
+        Call { id: "", name: "route", arguments: "{}" },
+        Call { id: "a", name: "unavailable", arguments: "{}" },
+        Call { id: "a", name: "route", arguments: "[]" },
+        Call { id: "a", name: "route", arguments: "{} trailing" },
+        Call { id: "a", name: "route", arguments: r#"{"fail":true}"# },
+        Call { id: "a", name: "route", arguments: r#"{"missing":true}"# },
+    ]
+    for call in calls {
+        provide { Trace, Sequence(call.clone(), 1, false) } {
+            let m = start(journey())?
+            assert (m.turn("check") ?? "rejected") == "rejected"
+            assert m.node() == "start"
+            assert m.messages().is_empty()
+            assert m.value("events") == .Some("/one/two")
+        }
+    }
+}
+
+priv layer Unreliable: Model {
+    fn complete(request: Request) -> Reply fails { services.Failure } {
+        if request.history.len() == 1 { return .Text("welcome") }
+        if request.prompt == "Finish" { fail services.Failure { reason: "offline" } }
+        .Invoke(Call { id: "a", name: "route", arguments: r#"{"end":true}"# })
+    }
+}
+
+test "model failure after transition preserves the last committed turn" {
+    provide { Trace, Unreliable } {
+        let m = start(journey())?
+        assert m.turn("hello")? == "welcome"
+        let reason = try { m.turn("go")? } catch { services.Failure { reason } => reason }
+        assert reason == "offline"
+        assert m.node() == "start"
+        assert !m.finished()
+        assert m.value("events") == .Some("/one/two")
+        assert m.messages().len() == 2
+        assert m.messages()[1].content == "welcome"
+    }
+}
+
+test "failed entry and terminal actions discard partial effects on manager state" {
+    provide { Trace, Route } {
+        let graph = journey()
+        graph.nodes[1].pre.push("break")
+        let m = start(graph)?
+        let error = try { m.transition("end")?; "" } catch { services.Failure { reason } => reason }
+        assert error == "action failed"
+        assert m.node() == "start"
+        assert m.value("events") == .Some("/one/two")
+        graph = journey()
+        graph.nodes[1].post.push("break")
+        m = start(graph)?
+        assert (m.turn("go") ?? "rejected") == "rejected"
+        assert !m.finished()
+        assert m.node() == "start"
+        assert m.messages().is_empty()
+        assert m.value("events") == .Some("/one/two")
+    }
+}
+
+test "after an explicit transition the previous tool is no longer callable" {
+    provide { Trace, Sequence(local_call(), 1, false) } {
+        let m = start(journey())?
+        m.transition("end")?
+        assert (m.turn("go") ?? "rejected") == "rejected"
+        assert m.node() == "end"
+        assert !m.finished()
+        assert m.messages().is_empty()
+        assert m.value("events") == .Some("/one/two/three/four")
+    }
+}
+
+priv layer EmptyReply: Model {
+    fn complete(_request: Request) -> Reply { .Text("  ") }
+}
+
+test "empty input and empty model replies cannot commit a turn" {
+    provide { Trace, EmptyReply } {
+        let m = start(journey())?
+        let input = try { m.turn("  ")? } catch { services.Failure { reason } => reason }
+        let output = try { m.turn("hello")? } catch { services.Failure { reason } => reason }
+        assert input == "empty user message"
+        assert output == "empty flow reply"
+        assert m.messages().is_empty()
+    }
+}

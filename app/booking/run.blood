@@ -1,0 +1,32 @@
+namespace booking
+
+/// Run one conversation with one argument per utterance.
+pub fn conversation(inputs: [str]) needs { flows.Model, std.sys.Stdio }
+    fails { services.Failure, std.sys.IoError } {
+    provide { Handlers } {
+        let manager = flows.start(graph())?
+        for text in inputs {
+            let reply = manager.turn(text)?
+            std.sys.Stdio.write_out("[${manager.node()}] $reply\n")?
+            if manager.finished() { break }
+        }
+    }
+}
+
+pub fn microphone() needs { flows.Model, services.STTService, services.TTSService, local.Device, std.sys.Stdio }
+    fails { services.Failure, std.sys.IoError } {
+    provide { Handlers } {
+        let manager = flows.start(graph())?
+        std.sys.Stdio.write_out("Demo appointment. Say morning or afternoon, then answer yes or no.\n")?
+        for _ in 0..6u64 {
+            std.sys.Stdio.write_out("[${manager.node()}] Recording three seconds...\n")?
+            let reply = manager.voice(local.Device.capture()?)?
+            local.Device.play(reply)?
+            if manager.finished() {
+                std.sys.Stdio.write_out("[${manager.node()}]\n")?
+                return
+            }
+        }
+        fail services.Failure { reason: "booking demo reached six turns" }
+    }
+}

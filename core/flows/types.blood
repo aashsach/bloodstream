@@ -1,0 +1,51 @@
+namespace flows
+
+pub struct Tool { name: str, description: str, parameters: str = "{\"type\":\"object\",\"properties\":{}}" }
+pub struct Call { id: str, name: str, arguments: str }
+pub struct Entry {
+    role: str
+    content: str
+    call: Option<Call> = .None
+    call_id: str = ""
+}
+pub struct Request { prompt: str, history: Vec<Entry>, tools: Vec<Tool> }
+pub enum Reply { Text(str), Invoke(Call) }
+
+pub service Model {
+    fn complete(request: Request) -> Reply fails { services.Failure }
+}
+
+@derive(Copy, Eq)
+pub enum Context { Append, Reset }
+
+pub struct Node {
+    name: str
+    prompt: str
+    tools: Vec<Tool> = []
+    pre: Vec<str> = []
+    post: Vec<str> = []
+    context: Context = .Append
+    wait_for_user: bool = false
+    terminal: bool = false
+}
+
+pub struct Graph { initial: str, nodes: Vec<Node>, max_calls: u64 = 8 }
+
+pub struct Result {
+    content: str
+    state: Map<str, str>
+    next: Option<str> = .None
+}
+
+pub service Handlers {
+    fn invoke(node: str, call: Call, state: Map<str, str>) -> Result fails { services.Failure }
+    fn action(node: str, name: str, state: Map<str, str>) -> Map<str, str> fails { services.Failure }
+}
+
+pub struct Manager {
+    priv graph: Graph
+    priv current: str
+    priv state: Map<str, str>
+    priv history: Vec<Entry> = []
+    priv ended: bool = false
+}

@@ -1,0 +1,84 @@
+namespace booking
+
+priv fn rejected(node: str, call: flows.Call, state: Map<str, str>) -> bool needs { flows.Handlers } {
+    try {
+        let _result = flows.Handlers.invoke(node, call, state)?
+        false
+    } catch { services.Failure { .. } => true }
+}
+
+test "booking validates the slot, rejects ambiguous arguments and requires a selection" {
+    provide { Handlers } {
+        let empty = Map.new<str, str>()
+        for args in ["{}", r#"{"slot":"midnight"}"#, r#"{"slot":"morning","extra":true}"#,
+            r#"{"slot":"morning","slot":"afternoon"}"#, r#"{"slot":true}"#] {
+            let call = flows.Call { id: "1", name: "choose_slot", arguments: args.clone() }
+            assert rejected("choose", call, empty)
+        }
+        let confirm = flows.Call { id: "2", name: "confirm_booking", arguments: r#"{"confirmed":true}"# }
+        assert rejected("confirm", confirm, empty)
+        let choose = flows.Call { id: "3", name: "choose_slot", arguments: r#"{"slot":"morning"}"# }
+        let selection = flows.Handlers.invoke("choose", choose, empty)?
+        assert selection.state.get("slot")? == "morning"
+        assert empty.len() == 0
+        for args in ["{}", r#"{"wrong":true}"#, r#"{"confirmed":"false"}"#, r#"{"confirmed":null}"#] {
+            let call = flows.Call { id: "4", name: "confirm_booking", arguments: args.clone() }
+            assert rejected("confirm", call, selection.state)
+        }
+    }
+}
+
+test "booking script handles clarifications, confirmation and cancellation in separate sessions" {
+    provide { Handlers, Script } {
+        let first = flows.start(graph())?
+        let second = flows.start(graph())?
+        assert first.turn("early")? == "Morning or afternoon?"
+        assert first.node() == "choose"
+        assert first.turn("Morning")? == "Confirm the morning appointment?"
+        assert second.turn("afternoon")? == "Confirm the afternoon appointment?"
+        assert first.value("slot") == .Some("morning")
+        assert second.value("slot") == .Some("afternoon")
+        assert second.turn("maybe")? == "Please answer yes or no."
+        assert second.node() == "confirm"
+        assert first.turn("yes")? == "Morning appointment booked."
+        assert first.finished() && first.node() == "booked"
+        assert !second.finished()
+        assert second.turn("no")? == "Booking cancelled."
+        assert second.finished() && second.node() == "cancelled"
+    }
+}
+
+test "the agent can open a conversation and the caller can close it early" {
+    provide { Handlers, Script } {
+        let m = flows.start(graph())?
+        assert m.greet()? == "Morning or afternoon?"
+        assert m.messages().len() == 1
+        assert m.messages()[0].role == "assistant"
+        assert (m.greet() ?? "rejected") == "rejected"
+        m.close()?
+        m.close()?
+        assert m.finished()
+        assert (m.turn("morning") ?? "rejected") == "rejected"
+    }
+}
+
+test "voice turns commit after synthesis and preserve the selection on synthesis failure" {
+    provide { Handlers, Script } {
+        let m = flows.start(graph())?
+        let clip = mock.beep()
+        provide { mock.Speech("morning"), mock.Voice(clip.clone()) } {
+            assert m.voice(clip)? == clip
+        }
+        let invalid = frames.Audio { pcm: [] }
+        provide { mock.Speech("yes"), mock.Voice(invalid.clone()) } {
+            assert (m.voice(clip) ?? invalid.clone()) == invalid
+        }
+        assert m.node() == "confirm" && !m.finished()
+        assert m.messages().len() == 4
+        assert m.value("slot") == .Some("morning")
+        provide { mock.Speech("no"), mock.Voice(clip.clone()) } {
+            assert m.voice(clip)? == clip
+        }
+        assert m.node() == "cancelled" && m.finished()
+    }
+}

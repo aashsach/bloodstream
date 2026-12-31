@@ -1,0 +1,105 @@
+namespace booking
+
+@derive(std.Json)
+priv struct Selection { slot: str }
+
+@derive(Copy, std.Json)
+priv struct Decision { confirmed: bool }
+
+/// A session-local example. No external calendar is modified.
+pub fn graph() -> flows.Graph {
+    let choose = flows.Tool {
+        name: "choose_slot",
+        description: "Select the requested slot for a demo appointment.",
+        parameters: r#"{"type":"object","properties":{"slot":{"type":"string","enum":["morning","afternoon"]}},"required":["slot"],"additionalProperties":false}"#
+    }
+    let confirm = flows.Tool {
+        name: "confirm_booking",
+        description: "Set confirmed to true for explicit consent or false for cancellation.",
+        parameters: r#"{"type":"object","properties":{"confirmed":{"type":"boolean"}},"required":["confirmed"],"additionalProperties":false}"#
+    }
+    flows.Graph {
+        initial: "choose",
+        nodes: [
+            flows.Node {
+                name: "choose",
+                prompt: "Schedule a demo appointment. Ask for morning or afternoon. Once the user specifies a slot, call choose_slot.",
+                tools: [choose]
+            },
+            flows.Node {
+                name: "confirm",
+                wait_for_user: true,
+                prompt: "Ask the user to confirm the selected slot. Wait for their answer before calling confirm_booking. If unclear, ask again.",
+                tools: [confirm]
+            },
+            flows.Node { name: "booked", prompt: "Briefly confirm the demo appointment and its slot.", terminal: true },
+            flows.Node { name: "cancelled", prompt: "Acknowledge cancellation of the demo appointment.", terminal: true }
+        ]
+    }
+}
+
+priv fn valid_slot(slot: str) -> bool { slot == "morning" || slot == "afternoon" }
+
+// Each tool accepts exactly one field. Reject extra or repeated keys too.
+priv fn arguments<T: std.Json>(json: str) -> T fails { services.Failure } {
+    try {
+        let args = std.json.decode<T>(json)?
+        let cursor = std.json.Cursor.new(json)
+        if cursor.next_field()?.is_none() || cursor.next_field()?.is_some() {
+            fail services.Failure { reason: "expected one booking argument" }
+        }
+        args
+    } catch {
+        std.json.Bad { .. } => fail services.Failure { reason: "invalid booking arguments" },
+        _ => ?,
+    }
+}
+
+pub layer Handlers: flows.Handlers {
+    fn invoke(node: str, call: flows.Call, state: Map<str, str>) -> flows.Result fails { services.Failure } {
+        if node == "choose" && call.name == "choose_slot" {
+            let slot = arguments<Selection>(call.arguments)?.slot
+            if !valid_slot(slot) { fail services.Failure { reason: "invalid appointment slot" } }
+            let updated = state.clone()
+            updated.insert("slot", slot.clone())
+            return flows.Result { content: "Confirm the $slot appointment?", state: updated, next: .Some("confirm") }
+        }
+        if node == "confirm" && call.name == "confirm_booking" {
+            let slot = state.get("slot") ?? ""
+            if !valid_slot(slot) { fail services.Failure { reason: "no slot selected" } }
+            if !arguments<Decision>(call.arguments)?.confirmed {
+                return flows.Result { content: "Booking cancelled.", state: state.clone(), next: .Some("cancelled") }
+            }
+            let label = if slot == "morning" { "Morning" } else { "Afternoon" }
+            return flows.Result { content: "$label appointment booked.", state: state.clone(), next: .Some("booked") }
+        }
+        fail services.Failure { reason: "unexpected booking tool" }
+    }
+
+    fn action(_node: str, _name: str, _state: Map<str, str>) -> Map<str, str> fails { services.Failure } {
+        fail services.Failure { reason: "unexpected booking action" }
+    }
+}
+
+/// Deterministic replacement for a tool-calling model in the offline demo.
+pub layer Script: flows.Model {
+    fn complete(request: flows.Request) -> flows.Reply fails { services.Failure } {
+        if request.history.is_empty() { return .Text("Morning or afternoon?") }
+        let last = request.history[request.history.len() - 1]
+        if last.role == "tool" { return .Text(last.content.clone()) }
+        if request.tools.len() != 1 { fail services.Failure { reason: "expected one booking tool" } }
+        let name = request.tools[0].name.clone()
+        let input = std.text.lower(last.content.trim())
+        if name == "choose_slot" {
+            if !valid_slot(input) { return .Text("Morning or afternoon?") }
+            let args = std.json.encode(Selection { slot: input })
+            return .Invoke(flows.Call { id: "selection", name, arguments: args })
+        }
+        if name == "confirm_booking" {
+            if input != "yes" && input != "no" && input != "cancel" { return .Text("Please answer yes or no.") }
+            let args = std.json.encode(Decision { confirmed: input == "yes" })
+            return .Invoke(flows.Call { id: "decision", name, arguments: args })
+        }
+        fail services.Failure { reason: "unexpected booking tool" }
+    }
+}

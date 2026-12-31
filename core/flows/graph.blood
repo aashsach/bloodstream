@@ -1,0 +1,34 @@
+namespace flows
+
+priv fn require_name(name: str) fails { services.Failure } {
+    if name.trim().is_empty() { fail services.Failure { reason: "empty flow name" } }
+}
+
+priv fn validate(graph: Graph) fails { services.Failure } {
+    if graph.max_calls == 0 || graph.max_calls > 64 {
+        fail services.Failure { reason: "max_calls must be between 1 and 64" }
+    }
+    let nodes = Set.new<str>()
+    for node in graph.nodes {
+        require_name(node.name)?
+        if !nodes.insert(node.name.clone()) { fail services.Failure { reason: "duplicate flow node" } }
+        if node.prompt.trim().is_empty() { fail services.Failure { reason: "missing node prompt" } }
+        if node.terminal && !node.tools.is_empty() { fail services.Failure { reason: "terminal node has tools" } }
+        for name in node.pre { require_name(name)? }
+        for name in node.post { require_name(name)? }
+        let tools = Set.new<str>()
+        for tool in node.tools {
+            require_name(tool.name)?
+            if !tools.insert(tool.name.clone()) { fail services.Failure { reason: "duplicate node tool" } }
+            if !is_object(tool.parameters) { fail services.Failure { reason: "invalid tool schema" } }
+        }
+    }
+    if !nodes.contains(graph.initial) { fail services.Failure { reason: "missing initial node" } }
+}
+
+priv fn resolve(graph: Graph, name: str) -> Node fails { services.Failure } {
+    for node in graph.nodes {
+        if node.name == name { return node.clone() }
+    }
+    fail services.Failure { reason: "unknown flow node" }
+}
