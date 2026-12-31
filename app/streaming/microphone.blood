@@ -17,8 +17,8 @@ pub fn Session.listen(mut s: Session, event: audio.Event) -> bool
     false
 }
 
-pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64)
-    needs { local.Duplex, openai.Curl, std.sys.Clock, std.sys.Stdio } fails { services.Failure } {
+pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64, detector: local.Detector = .Energy)
+    needs { local.Duplex, local.Silero, openai.Curl, std.sys.Clock, std.sys.Stdio } fails { services.Failure } {
     local.open()?
     defer local.close()
     defer s.reset()
@@ -26,7 +26,7 @@ pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64)
     while !local.stopping() {
         let input = local.read()?
         if input is .Some(clip) {
-            let event = vad.push(clip)?
+            let event = detector.classify(mut vad, clip)?
             if event is .Start(_) && s.turn.active { local.interrupt()? }
             if s.listen(event)? { std.sys.Stdio.eprintln("interrupted") }
         }
@@ -36,6 +36,7 @@ pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64)
             services.Failure { reason } => {
                 local.interrupt()?
                 s.reset()
+                if detector is .Silero(_) { local.Silero.reset() }
                 vad = audio.Vad.new(vad.threshold, vad.end_frames)
                 std.sys.Stdio.eprintln("provider error: $reason")
                 if reason.contains("authentication") { fail services.Failure { reason } }

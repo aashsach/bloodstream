@@ -4,7 +4,7 @@
 
 **Build real-time voice agents in [Blood](https://github.com/anomalyco/blood).**
 
-[Quick start](#quick-start) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
+[Download](https://github.com/aashsach/bloodstream/releases/latest) · [Quick start](#quick-start) · [Browser playground](#browser-playground) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
 
 </div>
 
@@ -14,7 +14,9 @@ Speak, pause for a reply, then interrupt it mid-sentence. Bloodstream handles tu
 
 ## Quick start
 
-Tested on macOS and Linux ARM64 with Blood 0.0.28, a C toolchain and libcurl development headers. The first dependency fetch requires network access.
+[Download the release](https://github.com/aashsach/bloodstream/releases/latest) for Apple silicon or Linux x86-64/ARM64. [Verify the checksum](docs/deploy.md#releases), extract the archive, enter its directory and run `./bloodstream demo`. The binary requires libcurl.
+
+To build from source, use Blood 0.0.28, a C toolchain and libcurl development headers. The first dependency fetch requires network access.
 
 ```sh
 git clone https://github.com/aashsach/bloodstream.git
@@ -31,6 +33,26 @@ assistant: Hello from Bloodstream
 ```
 
 Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known audio buffer, so you can check the entire path down to the last sample.
+
+### Browser playground
+
+With [uv](https://docs.astral.sh/uv/) installed, launch the local WebRTC server and open a browser in one command from the repo root.
+
+```sh
+uv run --project bridges --locked --extra webrtc python -m bridges playground
+```
+
+Choose **Start call**, allow microphone access, speak and pause. The mock server detects speech and plays a short tone. Its transcript is scripted. Watch the waveforms and turn timings, mute the mic or interrupt playback. **Hang up** releases the microphone. Stop the server with Ctrl-C.
+
+[![The local voice playground showing a scripted conversation and turn timings](docs/assets/playground.png)](docs/transports.md#browser-playground)
+
+For direct [OpenAI speech-to-speech](docs/browser-realtime.md), export `OPENAI_API_KEY` in your terminal and run the command below. Enter the local access code printed in the terminal. Your browser sends microphone audio directly to OpenAI once you start a call.
+
+```sh
+uv run --project bridges --locked --extra webrtc python -m bridges playground --realtime
+```
+
+Use [`--live`](docs/transports.md#browser-playground) instead to combine recognition, chat and synthesis providers. Both live modes can incur charges.
 
 ### Hear it on your Mac
 
@@ -64,11 +86,13 @@ For a live conversation, set `OPENAI_API_KEY` in a private `.env` file using the
 
 | Goal | How to run it |
 | --- | --- |
-| OpenAI speech-to-speech on macOS | [`./bloodstream local-realtime`](docs/realtime.md) with optional semantic VAD |
+| OpenAI speech-to-speech in a browser | [`playground --realtime`](docs/browser-realtime.md) |
+| OpenAI speech-to-speech on macOS | [`./bloodstream local-realtime`](docs/realtime.md) with macOS echo cancellation and optional semantic VAD |
 | Persistent transcription on macOS | [`./bloodstream local-transcribe`](docs/realtime.md#transcription) |
 | Mix speech providers | [Select Deepgram or OpenAI recognition and Cartesia, ElevenLabs or OpenAI synthesis](docs/providers.md). OpenAI handles chat. |
 | Host several calls | [`./bloodstream stream-mock --serve --vad`](docs/websocket.md#concurrent-sessions) or use `stream-openai` with the selected providers |
 | Connect a browser, room or phone | [WebRTC, LiveKit, Twilio and SIP/RTP bridges](docs/transports.md) |
+| Native voice detection | [Install Silero](docs/native-vad.md) and use `./bloodstream local-mock --silero` on macOS |
 | Filter room audio | [Silero microphone client with echo cancellation and noise suppression](docs/dsp.md) |
 
 The native server runs without Python. The bridges, Silero client and [OpenTelemetry exporter](docs/telemetry.md) are optional Python tools. See [deployment](docs/deploy.md) for containers, access controls and release builds.
@@ -114,12 +138,13 @@ Choose a pipeline with separate recognition, chat and synthesis stages, or conne
 | --- | --- | --- |
 | Pipeline | Ordered frames, reverse routing, bounded queues, interruption, history rollback | One active reply per conversation |
 | Local audio | Continuous microphone and speaker queues on macOS, energy VAD and barge-in | Native modes use default devices. The optional DSP client provides echo cancellation. |
+| WebRTC | Browser audio, SmallWebRTC signaling and RTVI voice events | Local Python bridge, up to 16 audio peers, host ICE only |
 | WebSocket | Raw PCM or Protobuf, explicit or automatic turns, streaming audio | Multi-session serving requires a streaming mode and `--serve` |
 | Protobuf | Audio, text, transcription, message and interruption frames | Turn controls use plain text |
 | Providers | OpenAI Realtime, OpenAI HTTP, Deepgram, ElevenLabs, Cartesia and mocks | Cascaded recognition transcribes segments. Direct Realtime modes use persistent sockets. |
 | Audio | Mono PCM16 resampling between 8 and 48 kHz | Raw input expects 16 kHz, voice playback uses 24 kHz |
 
-Long speech is divided at a quiet 20 ms interval near the four-second mark when at least five seconds are buffered. Each segment is transcribed independently, so words spanning a split can be misheard. Each optional WebRTC or telephony bridge handles one call.
+Long speech is divided at a quiet 20 ms interval near the four-second mark when at least five seconds are buffered. Each segment is transcribed independently, so words spanning a split can be misheard. The optional telephony bridges handle one call each.
 
 ### Send a WAV through the server
 
@@ -133,7 +158,7 @@ For a synthesized reply, switch to `./bloodstream stream-mock` or `./bloodstream
 
 ## Benchmarks
 
-One Bloodstream process served **500 concurrent WebSocket sessions** in a local [streaming load test](docs/load.md). The test opened connections in groups of up to 32 and waited for every client to connect before sending audio.
+One Bloodstream process served **500 concurrent WebSocket sessions** in a local [streaming load test](docs/load.md). The latency test opened up to 32 connections at a time. In a separate [burst test](docs/load.md#connection-bursts), all 20 batches of 500 simultaneous opens completed without a reset or retry.
 
 | Connected clients | Median time to first audio | p99 |
 | ---: | ---: | ---: |
@@ -157,7 +182,7 @@ Run `blood test` for the native suite. The [loopback suite](examples/check_loopb
 
 The [streaming checks](examples/check_streaming.py) keep the chat response open until the client receives PCM, verify cancellation of a stalled transcription, and check turn history after a retry. They run offline with simulated services. The [microphone tests](app/streaming/session_tests.blood) use a simulated device.
 
-Separate smoke checks completed a three-second macOS hardware echo and an OpenAI streaming turn using synthetic speech. The live client received its first PCM after **3.79 s** and the full 1.2-second reply after **5.04 s**. This is one observation, measured from `turn_end`. Conversation quality on a physical microphone with live providers still needs listening tests.
+Separate smoke checks completed a three-second macOS hardware echo and an OpenAI streaming turn using synthetic speech. The live client received its first PCM after **3.79 s** and the full 1.2-second reply after **5.04 s**. This is one observation, measured from `turn_end`. A separate live Realtime check sent one synthetic utterance and received 31,200 bytes of audio. A local Mac speaker check played a quiet synthetic phrase with voice processing enabled. None of the captured frames during playback reached the energy detector’s default threshold. These checks do not measure conversation quality across rooms or devices.
 
 ```sh
 blood check

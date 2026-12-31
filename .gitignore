@@ -31,3 +31,4 @@
 __pycache__/
 .venv/
 .ruff_cache/
+/bridges/interop/node_modules/

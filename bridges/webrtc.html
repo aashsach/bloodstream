@@ -1,56 +1,608 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-mode="external">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bloodstream · WebRTC</title>
+<meta name="color-scheme" content="dark">
+<title>Voice playground · Bloodstream</title>
 <style>
-body{margin:12vh auto;max-width:33rem;padding:1.5rem;font:18px/1.6 system-ui;background:#0b090c;color:#fff6ec}
-h1{letter-spacing:-.04em}strong{color:#ff6758}
-button{font:inherit;border:0;padding:.6em 1.2em;border-radius:2em;background:#ff6758;color:#140910;cursor:pointer}
-button:disabled{opacity:.45}audio{display:block;margin-top:1em;max-width:100%}
-</style>
-<h1>Bloodstream <strong>·</strong> WebRTC</h1>
-<p>Start opens the microphone for one local call. If the backend uses live providers, audio may leave this computer and incur charges. Use headphones.</p>
-<button id="start">Start</button> <button id="stop" disabled>Hang up</button>
-<p role="status" id="status">Microphone off</p>
-<audio autoplay controls></audio>
-<script>
-const peer = new RTCPeerConnection({iceServers: []});
-const start = document.querySelector("#start"), stop = document.querySelector("#stop");
-const statusText = document.querySelector("#status");
-let mic;
-function hangup() {
-  mic?.getTracks().forEach(t => t.stop());
-  peer.close();
-  stop.disabled = true;
-  statusText.textContent = "Call ended · microphone off";
+:root {
+  --ink: #fbf8f6; --dim: #aaa9af; --panel: #17171a; --line: #303035;
+  --red: #ff5349; --mint: #70dfbc;
+  --mono: ui-monospace, "SF Mono", Consolas, monospace;
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #0d0d0f; color: var(--ink);
 }
-stop.onclick = hangup;
-window.addEventListener("pagehide", hangup);
-peer.onconnectionstatechange = () => {
-  statusText.textContent = "Call " + peer.connectionState;
-  if (["disconnected", "failed", "closed"].includes(peer.connectionState)) hangup();
-};
-peer.ontrack = e => document.querySelector("audio").srcObject = new MediaStream([e.track]);
-start.onclick = async () => {
-  start.disabled = true;
-  try {
-    mic = await navigator.mediaDevices.getUserMedia({audio:true});
-    stop.disabled = false;
-    peer.addTrack(mic.getAudioTracks()[0], mic);
-    await peer.setLocalDescription(await peer.createOffer());
-    if (peer.iceGatheringState !== "complete") {
-      await new Promise(resolve => peer.onicegatheringstatechange = () => {
-        if (peer.iceGatheringState === "complete") resolve();
-      });
+* {box-sizing: border-box}
+body, h1, h2, p, dl, dd {margin: 0}
+button, input {font: inherit; color: inherit; cursor: pointer}
+button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+  border: 1px solid #3c3c41; background: #252529; border-radius: 12px;
+  padding: 12px 17px; font-size: 14px; font-weight: 550; white-space: nowrap;
+}
+button:hover:enabled {filter: brightness(1.15)}
+button:disabled {cursor: default; opacity: .48}
+button:focus-visible, input:focus-visible, [tabindex]:focus-visible {outline: 2px solid #ff8e86; outline-offset: 3px}
+[hidden] {display: none !important}
+svg {width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round}
+.wrap {width: min(1120px, 92%); margin-inline: auto}
+.row, header, .brand, #status, .actions, .meter, .notice {display: flex; align-items: center}
+.row {justify-content: space-between; gap: 12px}
+header {height: 76px; border-bottom: 1px solid #26262a}
+.brand {gap: 8px; font-size: 22px; font-weight: 700; letter-spacing: -.055em}
+.brand svg {width: 27px; height: 32px; color: var(--red)}
+#status {gap: 8px; color: var(--dim); font-size: 13px}
+#status::before, .meter::before {content: ""; width: 7px; height: 7px; border-radius: 50%; background: #82828b}
+#status[data-state="live"]::before {background: var(--mint); box-shadow: 0 0 0 4px #70dfbc12}
+#status[data-state="connecting"]::before {background: #f5bf54}
+.title {margin: clamp(24px, 5vh, 58px) 0 24px}
+h1 {font-size: clamp(28px, 3vw, 38px); line-height: 1.15; letter-spacing: -.05em; font-weight: 620}
+h2 {font-size: 16px; font-weight: 590; letter-spacing: -.025em}
+.quiet {background: transparent; color: #d6d4da; font-size: 13px; padding: 10px 14px}
+main {display: grid; grid-template-columns: 1.65fr 1fr; gap: 18px}
+.panel, dialog {background: var(--panel); border-radius: 19px; border: 1px solid var(--line); color: var(--ink)}
+.panel {overflow: hidden; min-width: 0}
+.bar {padding: 0 23px; height: 65px; border-bottom: 1px solid var(--line)}
+#clock {font: 14px var(--mono); color: #ceccd1; letter-spacing: .035em}
+.scope {
+  background: radial-gradient(ellipse at 48% 60%, #f83f3610, transparent 72%),
+    linear-gradient(#ffffff06 1px, transparent 1px), linear-gradient(90deg, #ffffff06 1px, transparent 1px), #121215;
+  background-size: auto, 32px 32px, 32px 32px, auto;
+  background-position: center;
+}
+canvas {display: block; width: 100%; height: clamp(156px, 24vh, 240px)}
+.meters {display: flex; justify-content: center; gap: 22px; padding: 23px 12px 0}
+.meter {font-size: 13px; gap: 8px; color: #cac9cf}
+.meter::before {background: currentColor; border-radius: 2px; width: 9px; height: 9px}
+#you::before {color: var(--red)}
+#bot::before {color: var(--mint)}
+.meter.active {color: white; font-weight: 600}
+#activity {text-align: center; padding: 0 16px 22px; font-size: 14px; color: #cbc9ce}
+.actions {justify-content: center; gap: 10px; padding: 22px 16px; border-top: 1px solid var(--line)}
+#call {background: var(--red); border-color: transparent; color: #200806; font-weight: 660; min-width: 140px}
+#call.live, #mute[aria-pressed=true] {background: #3b2424; color: #ff8980; border-color: #70322f}
+#call.live svg {transform: rotate(135deg)}
+#mute[aria-pressed=true] .slash {display: block}
+.slash {display: none}
+aside {display: grid; grid-template-rows: auto 1fr}
+#clear {padding: 8px; border: none; margin-right: -7px}
+#feed {height: 0; min-height: 100%; padding: 22px; overflow-y: auto; overflow-wrap: anywhere}
+#empty {display: grid; justify-items: center; align-content: center; height: 100%; text-align: center; color: var(--dim); font-size: 14px}
+#empty svg {width: 40px; height: 40px; margin-bottom: 16px; color: #898990; stroke-width: 1.25}
+#empty strong {font-weight: 550; color: #dedde1; font-size: 15px; margin-bottom: 5px}
+#empty p {max-width: 220px}
+.entry + .entry {margin-top: 20px}
+.entry strong {font-size: 13px; color: var(--red)}
+.entry.agent strong {color: var(--mint)}
+.entry time {font: 12px var(--mono); margin-left: 10px; color: var(--dim)}
+.entry p {margin-top: 4px; white-space: pre-wrap}
+dl {display: grid; grid-template-columns: repeat(4, 1fr); margin-top: 18px; padding: 22px 0}
+dl div {padding: 0 26px}
+dl div + div {border-left: 1px solid var(--line)}
+dt {color: var(--dim); font-size: 13px}
+dd {font: 500 24px/1.3 var(--mono); letter-spacing: -.04em; margin-top: 7px}
+dd span {font-size: 13px; color: var(--dim); letter-spacing: 0}
+.notice {align-items: flex-start; color: var(--dim); font-size: 13px; gap: 8px; padding: 21px 3px 30px}
+.notice svg {flex-shrink: 0; width: 16px}
+#alert {margin: 0 0 16px; color: #ffa49a}
+dialog {width: min(420px, 94vw); padding: 24px}
+dialog::backdrop {background: #000a}
+dialog p {font-size: 14px; color: var(--dim); margin: 14px 0 18px}
+label {padding: 15px 0; border-top: 1px solid var(--line); cursor: pointer}
+input {width: 20px; height: 20px; accent-color: var(--red)}
+@media (max-width: 860px) {
+  main {grid-template-columns: 1fr}
+  #feed {height: 220px}
+  dl div {padding: 0 16px}
+}
+@media (max-width: 560px) {
+  header {height: 64px}
+  .brand {font-size: 20px}
+  .quiet span {display: none}
+  .bar {padding: 0 16px; height: 55px}
+  .actions {padding: 17px 10px; gap: 8px}
+  .wrap:not(.row) {display: flex; flex-direction: column}
+  .title {order: -2; margin: 22px 0 12px}
+  .notice {order: -1; padding: 0 0 16px; font-size: 12px}
+  .actions button {padding-inline: 13px}
+  #call {min-width: 118px}
+  #mute span, #interrupt span {display: none}
+  dl {grid-template-columns: 1fr 1fr; padding: 0}
+  dl div {padding: 14px 18px}
+  dl div:nth-child(3) {border-left: none}
+  dl div:nth-child(n+3) {border-top: 1px solid var(--line)}
+}
+#access {padding: 15px 18px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px}
+#access div {flex: 1 1 310px}
+#access p {font-size: 13px; color: #ddd}
+#code {width: min(100%, 250px); height: auto; padding: 10px; background: #101013;
+  color: var(--ink); font: 14px var(--mono); border: 1px solid #595961; border-radius: 8px; cursor: text}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap row">
+    <div class="brand">
+      <svg viewBox="0 0 30 36" aria-hidden="true">
+        <path fill="currentColor" stroke="none" d="M15 0 3 14a15 15 0 1 0 24 0Z"/>
+        <path stroke="#101013" stroke-width="2.7" d="M5 20v4m5-8v12m5-16v19m5-14v10m5-7v4"/>
+      </svg>
+      Bloodstream
+    </div>
+    <div id="status" role="status">Disconnected</div>
+  </div>
+</header>
+<div class="wrap">
+  <div class="row title">
+    <h1>Voice playground</h1>
+    <button class="quiet" id="settings" aria-label="Audio settings" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h11m5 0h2M3 17h2m5 0h11"/><circle cx="16.5" cy="7" r="2.5"/><circle cx="7.5" cy="17" r="2.5"/></svg>
+      <span>Audio settings</span>
+    </button>
+  </div>
+  <div id="access" class="panel" hidden>
+    <div><strong>OpenAI Realtime</strong>
+      <p>Starting a call sends audio directly to OpenAI and incurs charges. Enter the local access code printed in your terminal. Keep your API key out of this page.</p>
+    </div>
+    <input id="code" aria-label="Local access code" type="password" autocomplete="off" maxlength="20" placeholder="Local access code">
+  </div>
+  <p id="alert" role="alert" hidden></p>
+  <main>
+    <section class="panel">
+      <div class="row bar"><h2>Audio monitor</h2><time id="clock">00:00</time></div>
+      <div class="scope">
+        <div class="meters">
+          <span id="you" class="meter">You</span>
+          <span id="bot" class="meter">Agent</span>
+        </div>
+        <canvas aria-hidden="true"></canvas>
+        <p id="activity" role="status">Start a call to test your voice agent</p>
+      </div>
+      <div class="actions">
+        <button id="call">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3H4a2 2 0 0 0-2 2c0 8 9 17 17 17a2 2 0 0 0 2-2v-3l-5-2-2 2a16 16 0 0 1-7-7l2-2-2-5Z"/></svg>
+          <span>Start call</span>
+        </button>
+        <button id="mute" aria-label="Mute" title="Mute" aria-pressed="false" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-3 0h6"/><path class="slash" d="M3 3l18 18"/></svg>
+          <span>Mute</span>
+        </button>
+        <button id="interrupt" title="Interrupt the agent" aria-label="Interrupt" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></svg>
+          <span>Interrupt</span>
+        </button>
+      </div>
+    </section>
+    <aside class="panel">
+      <div class="row bar">
+        <h2>Live transcript</h2>
+        <button id="clear" class="quiet" aria-label="Clear transcript" title="Clear transcript" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>
+        </button>
+      </div>
+      <div id="feed" role="log" aria-label="Conversation" tabindex="0">
+        <div id="empty">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 16a9 9 0 1 0-15 2l-1 4 5-2a9 9 0 0 0 11-4ZM8 12v-2m4 5V7m4 6V9"/></svg>
+          <strong>No messages yet</strong>
+          <p>Your speech and the agent’s replies will appear here.</p>
+        </div>
+      </div>
+    </aside>
+  </main>
+  <dl class="panel" aria-label="Latest turn latency from submission">
+    <div><dt>Transcription</dt><dd><bdi id="stt_ms">—</bdi> <span>ms</span></dd></div>
+    <div><dt>First token</dt><dd><bdi id="first_token_ms">—</bdi> <span>ms</span></dd></div>
+    <div><dt>First audio</dt><dd><bdi id="first_audio_ms">—</bdi> <span>ms</span></dd></div>
+    <div><dt>Total turn</dt><dd><bdi id="total_ms">—</bdi> <span>ms</span></dd></div>
+  </dl>
+  <div class="notice">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></svg>
+    <p>Start call opens your microphone. Use headphones to prevent feedback. Live providers can receive audio and charge for usage.</p>
+  </div>
+</div>
+<dialog id="options" aria-labelledby="settings-title">
+  <div class="row"><h2 id="settings-title">Audio settings</h2><form method="dialog"><button class="quiet">Done</button></form></div>
+  <p>Browser microphone processing applies on your next call. Available options depend on your device.</p>
+  <label class="row">Echo cancellation<input type="checkbox" id="echoCancellation" checked></label>
+  <label class="row">Noise suppression<input type="checkbox" id="noiseSuppression" checked></label>
+  <label class="row">Automatic gain<input type="checkbox" id="autoGainControl" checked></label>
+</dialog>
+<audio autoplay playsinline></audio>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const call = $("call"), mute = $("mute"), interrupt = $("interrupt"), activity = $("activity");
+const audio = document.querySelector("audio"), feed = $("feed");
+const mode = document.documentElement.dataset.mode;
+const direct = mode === "realtime";
+const endpoint = direct ? "/api/realtime" : "/api/offer";
+const prompt = mode === "mock" ? "Speak, then pause to hear a mock tone" :
+  mode === "live" ? "Start a call with live providers" : "Start a call to test your voice agent";
+activity.textContent = prompt;
+if (direct) {
+  $("access").hidden = false;
+  activity.textContent = "Start a speech-to-speech call";
+  document.querySelectorAll("dt")[1].textContent = "Response created";
+  document.querySelectorAll("dt")[2].textContent = "Audio started";
+} else if (mode === "mock") {
+  document.querySelector("aside h2").textContent = "Mock transcript";
+  document.querySelector("#empty p").textContent = "The mock agent uses scripted text instead of transcribing speech.";
+}
+else if (mode !== "live") {
+  document.querySelector("aside h2").textContent = "Transcript";
+  document.querySelector("#empty p").textContent = "Connect to see replies. Mock servers return scripted text.";
+}
+let session = null;
+
+function status(text, state) {
+  $("status").textContent = text;
+  $("status").dataset.state = state;
+}
+function error(message) {
+  $("alert").textContent = message;
+  $("alert").hidden = !message;
+}
+function refresh(s) {
+  $("you").classList.toggle("active", s.you && !s.muted);
+  $("bot").classList.toggle("active", s.bot);
+  activity.textContent = s.you && !s.muted ? "Speech detected" : s.bot ? "Agent speaking" :
+    s.pending ? "Waiting for agent" : s.muted ? "Microphone muted" : "Listening";
+  mute.setAttribute("aria-pressed", String(s.muted));
+  mute.title = mute.querySelector("span").textContent = s.muted ? "Unmute" : "Mute";
+  mute.setAttribute("aria-label", mute.title);
+}
+function updateMetrics(data) {
+  document.querySelectorAll("dd bdi").forEach(field => {
+    field.textContent = Number.isFinite(data[field.id]) ? data[field.id] : "—";
+  });
+}
+function text(s, role, delta, final, item = null) {
+  if (!delta) return;
+  const follow = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 50;
+  // Realtime transcription can finish after the next turn has started.
+  const key = item ? role + ":" + item : role;
+  if (!s.entries.has(key)) {
+    $("empty").hidden = true;
+    $("clear").disabled = false;
+    const entry = document.createElement("div");
+    const speaker = document.createElement("strong");
+    const stamp = document.createElement("time");
+    entry.className = "entry " + role;
+    speaker.textContent = role === "agent" ? "Agent" : "You";
+    stamp.textContent = $("clock").textContent;
+    const body = document.createElement("p");
+    entry.dataset.key = key;
+    s.entries.set(key, body);
+    entry.append(speaker, stamp, body);
+    feed.append(entry);
+    // Retain the last 100 messages on the page only.
+    if (feed.childElementCount > 101) {
+      const old = feed.children[1];
+      if (s.entries.get(old.dataset.key) === old.lastElementChild) s.entries.delete(old.dataset.key);
+      old.remove();
     }
-    const response = await fetch("/offer", {method:"POST", body:peer.localDescription.sdp});
-    if (!response.ok) throw Error("Signaling failed");
-    await peer.setRemoteDescription({type:"answer",sdp:await response.text()});
+  }
+  const node = s.entries.get(key);
+  if (item ? !final : role === "agent") node.append(delta);
+  else node.textContent = delta;
+  if (final) s.entries.delete(key);
+  if (follow) feed.scrollTop = feed.scrollHeight;
+}
+function clearTranscript() {
+  if (session) session.entries.clear();
+  feed.replaceChildren($("empty"));
+  $("empty").hidden = false;
+  $("clear").disabled = true;
+}
+function send(s, type, data) {
+  if (s.channel.readyState === "open") {
+    s.channel.send(JSON.stringify({label: "rtvi-ai", type, id: String(++s.sequence), data}));
+  }
+}
+function connected(s) {
+  if (s.ready) return;
+  s.ready = true;
+  clearTimeout(s.timeout);
+  s.started = performance.now();
+  s.timer = setInterval(() => {
+    const t = Math.floor((performance.now() - s.started) / 1000);
+    $("clock").textContent = [Math.floor(t / 60), t % 60].map(n => String(n).padStart(2, "0")).join(":");
+  }, 500);
+  status("Connected", "live");
+  call.querySelector("span").textContent = "Hang up";
+  mute.disabled = interrupt.disabled = false;
+  refresh(s);
+}
+function realtimeEvent(s, m) {
+  // Relative timings use event receipt at the browser, independent of audio rendering.
+  function mark(field) {
+    if (s.submitted == null) return;
+    $(field).textContent = Math.round(performance.now() - s.submitted);
+  }
+  switch (m?.type) {
+    case "session.created": connected(s); break;
+    case "input_audio_buffer.speech_started":
+      error("");
+      s.you = true;
+      s.pending = false;
+      break;
+    case "input_audio_buffer.speech_stopped":
+      s.you = false;
+      s.pending = true;
+      s.input = m.item_id;
+      s.submitted = performance.now();
+      updateMetrics({});
+      break;
+    case "conversation.item.input_audio_transcription.delta":
+      text(s, "user", m.delta, false, m.item_id);
+      break;
+    case "conversation.item.input_audio_transcription.completed":
+      text(s, "user", m.transcript, true, m.item_id);
+      if (m.item_id === s.input) mark("stt_ms");
+      break;
+    case "conversation.item.input_audio_transcription.failed":
+      error("OpenAI could not transcribe this turn.");
+      break;
+    case "response.created":
+      s.response = m.response.id;
+      s.generating = true;
+      mark("first_token_ms");
+      break;
+    case "response.output_audio_transcript.delta":
+    case "response.output_audio_transcript.done":
+      if (m.response_id !== s.response || m.response_id === s.cancelled) return;
+      text(s, "agent", m.delta || m.transcript, m.type.endsWith(".done"), m.item_id);
+      break;
+    case "output_audio_buffer.started":
+      if (m.response_id !== s.response || m.response_id === s.cancelled) return;
+      s.bot = true;
+      s.pending = false;
+      mark("first_audio_ms");
+      break;
+    case "output_audio_buffer.stopped":
+    case "output_audio_buffer.cleared":
+      if (m.response_id !== s.response) return;
+      s.bot = false;
+      if (m.type.endsWith(".stopped")) mark("total_ms");
+      else s.cancelled = s.response;
+      break;
+    case "response.done":
+      if (m.response.id !== s.response) return;
+      s.generating = s.pending = false;
+      if (m.response.status === "failed") error("OpenAI could not generate a reply.");
+      break;
+    case "error":
+      error("Realtime request failed. Check model access, settings and quota.");
+      break;
+  }
+  if (s.ready) refresh(s);
+}
+function message(s, event) {
+  if (session !== s || typeof event.data !== "string") return;
+  let m;
+  try { m = JSON.parse(event.data); } catch { return; }
+  if (direct) return realtimeEvent(s, m);
+  if (m?.label !== "rtvi-ai") return;
+  const data = m.data || {};
+  switch (m.type) {
+    case "bot-ready":
+      connected(s);
+      break;
+    case "user-started-speaking": s.you = true; s.pending = false; error(""); break;
+    case "user-stopped-speaking": s.you = false; s.pending = true; break;
+    case "bot-started-speaking": s.bot = true; s.pending = false; break;
+    case "bot-stopped-speaking": s.bot = false; break;
+    case "user-transcription": text(s, "user", data.text, data.final); break;
+    case "bot-llm-text": text(s, "agent", data.text, false); break;
+    case "bot-llm-stopped": s.entries.delete("agent"); break;
+    case "server-message":
+      if (data.type === "metrics") updateMetrics(data);
+      if (data.type === "interrupted" || data.type === "turn_done") {
+        s.entries.delete("agent");
+        if (data.type === "interrupted") {
+          s.you = false;
+          s.entries.delete("user");
+        }
+        s.bot = s.pending = false;
+      }
+      break;
+    case "error-response":
+    case "error":
+      s.bot = s.pending = false;
+      error(data.error || "The agent could not complete this turn.");
+      if (data.fatal) return end(s);
+      break;
+  }
+  if (s.ready) refresh(s);
+}
+
+// Tap each stream without routing the microphone into the speakers.
+const canvas = document.querySelector("canvas"), pen = canvas.getContext("2d");
+function monitor(s, stream, color) {
+  const analyser = s.context.createAnalyser();
+  analyser.fftSize = 2048;
+  s.context.createMediaStreamSource(stream).connect(analyser);
+  s.traces.push({analyser, color, samples: new Float32Array(analyser.fftSize)});
+}
+function draw() {
+  const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+    canvas.width = Math.round(w * ratio);
+    canvas.height = Math.round(h * ratio);
+    pen.setTransform(ratio, 0, 0, ratio, 0, 0);
+  }
+  pen.clearRect(0, 0, w, h);
+  // The disconnected illustration is static. Only real samples appear during a call.
+  if (!session) {
+    for (let i = 0; i < 16; i++) {
+      pen.beginPath();
+      pen.lineWidth = i === 0 ? 2 : 1;
+      pen.strokeStyle = i === 0 ? "#ff5548" : "rgba(255,67,51," + (0.32 - i * 0.017) + ")";
+      for (let x = 0; x <= w; x++) {
+        const t = x / w - .5;
+        const a = Math.exp(-46 * t * t) + .20 * Math.exp(-170 * (Math.abs(t) - .30) ** 2);
+        const wave = Math.sin(t * 51 + i * .22) * .75 + Math.sin(t * 96 - i * .33) * .25;
+        pen.lineTo(x, h * (.5 + a * wave * (.42 - i * .014)));
+      }
+      pen.stroke();
+    }
+    return;
+  }
+  for (const {analyser, color, samples} of session.traces) {
+    analyser.getFloatTimeDomainData(samples);
+    pen.beginPath();
+    pen.strokeStyle = color;
+    pen.lineWidth = 1.65;
+    for (let x = 0; x < w; x++) {
+      const y = samples[Math.floor(samples.length * x / w)];
+      pen.lineTo(x, h * (.5 - Math.tanh(3 * y) * .46));
+    }
+    pen.stroke();
+  }
+  session.animation = requestAnimationFrame(draw);
+}
+new ResizeObserver(() => { if (!session) draw(); }).observe(canvas);
+
+function forget(s, pc_id) {
+  if (!pc_id) return;
+  fetch(endpoint, {method: "DELETE", headers: s.headers, redirect: "error",
+    body: JSON.stringify({pc_id}), keepalive: true}).catch(() => {});
+}
+function end(s, reason) {
+  if (!s || session !== s) return;
+  session = null;
+  clearTimeout(s.timeout);
+  clearInterval(s.timer);
+  cancelAnimationFrame(s.animation);
+  s.stream?.getTracks().forEach(track => track.stop());
+  s.peer?.close();
+  s.context?.close();
+  audio.srcObject = null;
+  audio.controls = false;
+  forget(s, s.id);
+  $("code").disabled = false;
+  call.classList.remove("live");
+  call.querySelector("span").textContent = "Start call";
+  mute.disabled = interrupt.disabled = true;
+  refresh({});
+  status("Disconnected", "idle");
+  activity.textContent = "Microphone off";
+  if (reason) error(reason);
+  draw();
+}
+async function gather(peer) {
+  if (peer.iceGatheringState === "complete") return;
+  await new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      peer.removeEventListener("icegatheringstatechange", check);
+      resolve();
+    };
+    const check = () => { if (peer.iceGatheringState === "complete") done(); };
+    const timer = setTimeout(done, 5000);
+    peer.addEventListener("icegatheringstatechange", check);
+  });
+}
+async function start() {
+  const headers = {"Content-Type": "application/json"};
+  if (direct) {
+    const code = $("code").value.trim();
+    if (!/^[a-zA-Z0-9_-]{20}$/.test(code)) {
+      error("Enter the 20-character access code from your terminal.");
+      $("code").focus();
+      return;
+    }
+    headers.Authorization = "Bearer " + code;
+    $("code").disabled = true;
+  }
+  const s = session = {sequence: 0, muted: false, traces: [], entries: new Map(), headers};
+  call.classList.add("live");
+  call.querySelector("span").textContent = "Cancel";
+  activity.textContent = "Waiting for microphone access";
+  status("Connecting", "connecting");
+  $("clock").textContent = "00:00";
+  updateMetrics({});
+  clearTranscript();
+  error("");
+  try {
+    s.context = new AudioContext();
+    await s.context.resume();
+    if (session !== s) return;
+    const constraints = {};
+    document.querySelectorAll("dialog input").forEach(input => constraints[input.id] = input.checked);
+    const stream = await navigator.mediaDevices.getUserMedia({audio: constraints});
+    if (session !== s) return stream.getTracks().forEach(track => track.stop());
+    s.stream = stream;
+    s.timeout = setTimeout(() => end(s, "Connection timed out. Check the WebRTC bridge and backend."), 20000);
+    activity.textContent = "Connecting to agent";
+    const peer = s.peer = new RTCPeerConnection({iceServers: []});
+    const track = stream.getAudioTracks()[0];
+    track.onended = () => end(s, "Microphone disconnected.");
+    peer.addTrack(track, stream);
+    monitor(s, stream, "#ff554b");
+    draw();
+    peer.ontrack = event => {
+      if (session !== s) return;
+      const reply = new MediaStream([event.track]);
+      monitor(s, reply, "#70dfbc");
+      audio.srcObject = reply;
+      audio.play().catch(() => {
+        if (session === s) {
+          audio.controls = true;
+          error("Audio playback is paused. Press play below to hear the agent.");
+        }
+      });
+    };
+    peer.onconnectionstatechange = () => {
+      if (["failed", "closed", "disconnected"].includes(peer.connectionState)) end(s, "Call disconnected.");
+    };
+    const channel = s.channel = peer.createDataChannel(direct ? "oai-events" : "chat");
+    if (!direct) channel.onopen = () => send(s, "client-ready", {version: "2.5.0", about: {library: "bloodstream"}});
+    channel.onmessage = event => message(s, event);
+    channel.onclose = () => end(s, "The agent closed the connection.");
+    await peer.setLocalDescription(await peer.createOffer());
+    await gather(peer);
+    if (session !== s) return;
+    const response = await fetch(endpoint, {
+      method: "POST", headers, redirect: "error",
+      body: JSON.stringify(peer.localDescription), signal: AbortSignal.timeout(15000)
+    });
+    if (direct && response.status === 403) throw Error("Check your local access code.");
+    if (direct && response.status === 410) throw Error("Restart the playground for a new access code.");
+    if (direct && response.status === 409) throw Error("Another call is active. End it before reconnecting.");
+    if (!response.ok) throw Error("Signaling failed (HTTP " + response.status + ").");
+    const answer = await response.json();
+    if (session !== s) return forget(s, answer.pc_id);
+    s.id = answer.pc_id;
+    await peer.setRemoteDescription({type: answer.type, sdp: answer.sdp});
   } catch (err) {
-    hangup();
-    statusText.textContent = "Could not start call. " + err.message;
+    end(s, err.name === "NotAllowedError" ? "Allow microphone access and try again." :
+      "Could not start call. " + err.message);
+  }
+}
+call.onclick = () => session ? end(session) : start();
+mute.onclick = () => {
+  const s = session;
+  s.muted = !s.muted;
+  s.stream.getAudioTracks()[0].enabled = !s.muted;
+  refresh(s);
+};
+interrupt.onclick = () => {
+  const s = session;
+  if (!direct) return send(s, "client-message", {t: "interrupt"});
+  if (s.channel.readyState !== "open") return;
+  if (s.generating) s.channel.send(JSON.stringify({type: "response.cancel", response_id: s.response}));
+  if (s.bot || s.generating) {
+    s.channel.send(JSON.stringify({type: "output_audio_buffer.clear"}));
+    s.cancelled = s.response;
+    s.bot = s.pending = s.generating = false;
+    refresh(s);
   }
 };
+$("clear").onclick = clearTranscript;
+$("settings").onclick = () => $("options").showModal();
+window.addEventListener("pagehide", () => end(session));
 </script>
+</body>
 </html>

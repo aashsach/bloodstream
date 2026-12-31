@@ -2,6 +2,8 @@
 
 [← Bloodstream](../README.md) · [WebSocket protocol](websocket.md)
 
+For voice detection without Python, see [native Silero](native-vad.md).
+
 This optional Python client runs [Silero VAD](https://github.com/snakers4/silero-vad),
 noise suppression and adaptive echo cancellation on the microphone host. It owns
 turn detection and sends speech to Bloodstream over the raw WebSocket protocol.

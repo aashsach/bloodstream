@@ -39,3 +39,13 @@ static size_t pcm_pop(struct pcm_ring *ring, uint8_t *dst, size_t n, int require
     atomic_store(&ring->consumed, begin + n);
     return n;
 }
+
+// Only the render callback advances consumed. An interrupt atomically marks
+// the old audio to discard without racing new writes from the control thread.
+static size_t voice_render(struct pcm_ring *ring, uint64_t discard, uint8_t *dst, size_t n) {
+    if (discard > atomic_load(&ring->consumed))
+        atomic_store(&ring->consumed, discard);
+    size_t used = pcm_pop(ring, dst, n, 0);
+    memset(dst + used, 0, n - used);
+    return used;
+}

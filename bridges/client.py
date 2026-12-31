@@ -2,11 +2,15 @@
 
 import asyncio
 import audioop
+import json
 import os
 import struct
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect
+
+backend_token = ContextVar("backend_token", default=None)
 
 INPUT = 640  # 20 ms, mono signed PCM16, 16 kHz
 OUTPUT = 960  # 20 ms at 24 kHz
@@ -43,7 +47,7 @@ async def race(*jobs):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def bridge(url, source, play, clear):
+async def bridge(url, source, play, clear, *, events=None, controls=None):
     """Forward a 16 kHz PCM async iterator and play a 24 kHz PCM reply."""
     uri = urlsplit(url)
     if (
@@ -53,14 +57,18 @@ async def bridge(url, source, play, clear):
         or uri.password
     ):
         raise ValueError("Use a local ws://127.0.0.1 backend")
-    token = os.environ.get("BLOODSTREAM_TOKEN")
+    if events is not None:
+        if uri.path not in ("", "/", "/events") or uri.query or uri.fragment:
+            raise ValueError("WebRTC events need a direct Bloodstream backend")
+        url = uri._replace(path="/events").geturl()
+    token = backend_token.get() or os.environ.get("BLOODSTREAM_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with connect(
         url,
         additional_headers=headers,
         proxy=None,
         compression=None,
-        max_size=4096,
+        max_size=131072 if events is not None else 4096,
         max_queue=8,
         open_timeout=5,
         close_timeout=2,
@@ -76,19 +84,60 @@ async def bridge(url, source, play, clear):
                     await ws.send(bytes(pending[:INPUT]))
                     del pending[:INPUT]
 
+        async def send_controls():
+            while True:
+                command = await controls.get()
+                if command != "interrupt":
+                    raise ValueError("Unknown media control")
+                await ws.send(command)
+
+        def emit(kind, **fields):
+            if events is not None:
+                events({"type": kind, **fields})
+
         async def download():
+            speaking = False
             async for message in ws:
                 if isinstance(message, bytes):
                     if not message or len(message) > OUTPUT or len(message) % 2:
                         raise ValueError(
                             "Unexpected PCM response, check --vad streaming mode"
                         )
+                    if not speaking:
+                        emit("bot-started-speaking")
+                        speaking = True
                     await play(message)
-                elif message == "interrupted":
-                    await clear()
-                elif message != "turn_done":
-                    raise RuntimeError(
-                        "Bloodstream rejected a turn, check the backend logs"
-                    )
+                    continue
+                if message in ("interrupted", "turn_done") or message.startswith(
+                    "error:"
+                ):
+                    if message != "turn_done":
+                        await clear()
+                    if speaking:
+                        emit("bot-stopped-speaking")
+                        speaking = False
+                    if message.startswith("error:"):
+                        if events is None:
+                            raise RuntimeError(
+                                "Bloodstream rejected a turn, check the backend logs"
+                            )
+                        # Keep backend errors private and the next turn usable.
+                        emit(
+                            "error",
+                            message="Voice turn failed. Check the server configuration.",
+                        )
+                    else:
+                        emit(message)
+                    continue
+                if events is None:
+                    raise ValueError("Unexpected backend message")
+                event = json.loads(message)
+                if event["type"] == "metrics":
+                    emit("metrics", **event["data"])
+                else:
+                    events(event)
 
-        await race(upload(), download())
+        jobs = [upload(), download()]
+        if controls is not None:
+            jobs.append(send_controls())
+        await race(*jobs)

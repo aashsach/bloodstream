@@ -40,5 +40,6 @@ The [workflow](../.github/workflows/build.yml) builds Linux x86-64, Linux ARM64 
 ```sh
 shasum -a 256 -c bloodstream-linux-arm64.sha256
 tar xzf bloodstream-linux-arm64.tar.gz
+cd bloodstream-linux-arm64
 ./bloodstream demo
 ```

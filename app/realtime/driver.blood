@@ -6,13 +6,69 @@ pub extern service Socket {
     fn close() = "bloodstream_rt_close"
 }
 
+// Audio arrives in response order, but a truncation offset is relative
+// to one (item_id, content_index), even when chunks are interleaved.
+priv struct AudioPart {
+    item: str
+    index: u64
+    total: u64 = 0
+}
+
+@derive(Copy)
+priv struct Span {
+    part: u64
+    bytes: u64
+}
+
 priv struct Playback {
     id: str = ""
-    item: str = ""
-    index: u64 = 0
+    parts: Vec<AudioPart> = []
+    spans: Vec<Span> = []
     done: bool = false
     submitted: u64 = 0
     pcm: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Playback.append(mut p: Playback, item: str, index: u64, pcm: [u8]) fails { services.Failure } {
+    if p.pcm.len() + pcm.len() > 4194304 {
+        fail services.Failure { reason: "Realtime playback backlog exceeded 4 MiB. Check the output device." }
+    }
+    let part = p.parts.len()
+    for i in 0..p.parts.len() {
+        if p.parts[i].index == index && p.parts[i].item == item { part = i; break }
+    }
+    if part == p.parts.len() {
+        if part >= 256 { fail services.Failure { reason: "Realtime response exceeded 256 audio parts" } }
+        p.parts.push(AudioPart { item: item.clone(), index })
+    }
+    let count = p.spans.len()
+    if count > 0 && p.spans[count - 1].part == part {
+        p.spans[count - 1].bytes += pcm.len()
+    } else {
+        if count >= 16384 { fail services.Failure { reason: "Too many interleaved Realtime audio chunks" } }
+        p.spans.push(Span { part, bytes: pcm.len() })
+    }
+    p.parts[part].total += pcm.len()
+    p.pcm.push_bytes(pcm)
+}
+
+priv fn Playback.truncations(p: Playback, queued: u64) -> Vec<str> {
+    let remaining = if p.submitted >= queued { p.submitted - queued } else { 0u64 }
+    let heard = Vec.filled<u64>(p.parts.len(), 0)
+    for span in p.spans {
+        if remaining == 0 { break }
+        let n = if remaining < span.bytes { remaining } else { span.bytes }
+        heard[span.part] += n
+        remaining -= n
+    }
+    let events: Vec<str> = []
+    for i in 0..p.parts.len() {
+        let part = p.parts[i]
+        if heard[i] < part.total {
+            events.push(truncate_event(part.item, part.index, heard[i]))
+        }
+    }
+    events
 }
 
 priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { services.Failure } {
@@ -29,13 +85,13 @@ priv fn client(c: Config) -> http.WsClient needs { std.sys.Random } fails { serv
     http.WsClient.connect(host, path(c), nonce, [("Authorization", "Bearer ${c.key}")], .None, http.WsClientConfig {})?
 }
 
-priv fn capture(mut ws: http.WsClient, mut vad: audio.Vad, transcribe: bool, clip: frames.Audio)
-    needs { std.sys.Random } fails { services.Failure, http.WsError } {
+priv fn capture(mut ws: http.WsClient, mut vad: audio.Vad, transcribe: bool, clip: frames.Audio, detector: local.Detector)
+    needs { std.sys.Random, local.Silero } fails { services.Failure, http.WsError } {
     if !transcribe {
         ws.send_text(append_audio(clip)?, mask()?)?
         return
     }
-    match vad.push(clip)? {
+    match detector.classify(mut vad, clip)? {
         .Quiet => (),
         .Start(data) => ws.send_text(append_audio(data)?, mask()?)?,
         .Speech(data) => ws.send_text(append_audio(data)?, mask()?)?,
@@ -63,9 +119,8 @@ priv fn handle(mut ws: http.WsClient, mut p: Playback, event: Event, simulated: 
         .Speech => {
             let queued = if simulated { 0u64 } else { local.queued_bytes() }
             if !simulated { local.interrupt()? }
-            if !p.item.is_empty() {
-                let played = if p.submitted >= queued { p.submitted - queued } else { 0u64 }
-                ws.send_text(truncate_event(p.item, p.index, played), mask()?)?
+            for msg in p.truncations(queued) {
+                ws.send_text(msg, mask()?)?
             }
             p = Playback {}
         },
@@ -75,18 +130,14 @@ priv fn handle(mut ws: http.WsClient, mut p: Playback, event: Event, simulated: 
         },
         .Audio { id, item, index, pcm } => {
             if id != p.id || p.done { return }
-            if p.item.is_empty() { p.item = item.clone(); p.index = index }
-            if p.item != item || p.index != index || p.pcm.len() + pcm.len() > 4194304 {
-                fail services.Failure { reason: "unsupported Realtime audio output" }
-            }
-            p.pcm.push_bytes(pcm)
+            p.append(item, index, pcm)?
         },
         .Done { id, status } => {
             if id != p.id { return }
             if status == "cancelled" {
                 if !simulated { local.interrupt()? }
                 p = Playback {}
-            } else if status == "completed" && !p.item.is_empty() {
+            } else if status == "completed" && !p.parts.is_empty() {
                 p.done = true
             } else {
                 fail services.Failure { reason: "Realtime response failed or returned no audio" }
@@ -101,15 +152,40 @@ priv fn handle(mut ws: http.WsClient, mut p: Playback, event: Event, simulated: 
     }
 }
 
-priv fn attempt(c: Config, mut completed: u64) -> bool
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex }
+@derive(Copy, Eq)
+pub enum AudioMode { Voice, Headphones, HalfDuplex }
+
+// Keep consuming capture frames in half-duplex mode. Replacing them with
+// silence maintains the server VAD clock without replaying mic backlog.
+@derive(Copy)
+priv struct EchoGuard {
+    enabled: bool = false
+    until: u64 = 0
+}
+
+priv fn EchoGuard.observe(mut g: EchoGuard, playing: bool, now: u64) {
+    if g.enabled && playing { g.until = now + 300000000 }
+}
+
+priv fn EchoGuard.filter(g: EchoGuard, clip: frames.Audio, now: u64) -> frames.Audio {
+    if g.enabled && now < g.until {
+        return frames.Audio { pcm: Vec.filled<u8>(clip.pcm.len(), 0), rate: clip.rate }
+    }
+    clip.clone()
+}
+
+priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex, local.Silero }
     fails { services.Failure, http.WsError } {
+    let mode = options.mode
+    if options.detector is .Silero(_) { local.Silero.reset() }
     let simulated = c.port != 0
     let ws = client(c)?
     let result = Socket.connect(c.port)
     if result == -2 { fail services.Failure { reason: "Realtime server TLS verification failed" } }
     if result != 0 { return false }
     defer Socket.close()
+    let guard = EchoGuard {}
     let ready = false
     defer { if ready && !simulated { local.close() } }
     let p = Playback {}
@@ -150,7 +226,15 @@ priv fn attempt(c: Config, mut completed: u64) -> bool
                             _ => fail services.Failure { reason: "invalid Realtime event" },
                         }
                         if ev is .Ready && !ready {
-                            if !simulated { local.open()? }
+                            let voice = !c.transcribe && mode == .Voice && !simulated && local.open_voice()
+                            if !simulated && !voice { local.open()? }
+                            guard.enabled = !c.transcribe && !voice && mode != .Headphones
+                            if voice {
+                                std.sys.Stdio.eprintln("macOS voice processing active. Speak to interrupt.")
+                            } else if guard.enabled {
+                                if mode == .Voice && !simulated { std.sys.Stdio.eprintln("Voice processing unavailable. Using speaker protection.") }
+                                std.sys.Stdio.eprintln("Half-duplex mode. Wait for playback to finish before speaking.")
+                            }
                             ready = true
                             std.sys.Stdio.eprintln("Realtime session ready")
                         } else if ready {
@@ -164,7 +248,9 @@ priv fn attempt(c: Config, mut completed: u64) -> bool
             while ws.has_pending_reply() { let _ok = ws.encode_next_reply(mask()?) }
         }
         if ready {
-            if output(mut p, simulated)? {
+            let drained = output(mut p, simulated)?
+            guard.observe(p.submitted > 0, now)
+            if drained {
                 completed += 1
                 std.sys.Stdio.eprintln("Realtime played ${p.submitted} bytes")
                 p = Playback {}
@@ -175,12 +261,13 @@ priv fn attempt(c: Config, mut completed: u64) -> bool
                 if simulated {
                     if now >= next {
                         let level: u8 = if tick % 50 < 6 { 9 } else { 0 }
-                        capture(mut ws, mut vad, c.transcribe, frames.Audio { pcm: Vec.filled<u8>(640, level) })?
+                        let clip = frames.Audio { pcm: Vec.filled<u8>(640, level) }
+                        capture(mut ws, mut vad, c.transcribe, guard.filter(clip, now), options.detector)?
                         tick += 1
                         next = now + 20000000
                     }
                 } else if local.read()? is .Some(clip) {
-                    capture(mut ws, mut vad, c.transcribe, clip)?
+                    capture(mut ws, mut vad, c.transcribe, guard.filter(clip, now), options.detector)?
                 }
             }
         }
@@ -193,13 +280,15 @@ priv fn attempt(c: Config, mut completed: u64) -> bool
 
 @derive(Copy)
 pub struct Options {
+    detector: local.Detector = .Energy
     transcribe: bool = false
     simulate: bool = false
+    mode: AudioMode = .Voice
 }
 
 /// Run until Ctrl-C or the turn limit. Simulation uses only synthetic
 /// audio and a dummy key on loopback, and never opens a local device.
-pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex } fails { services.Failure } {
+pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, Socket, local.Duplex, local.Silero } fails { services.Failure } {
     try {
         let c = config(options.transcribe, options.simulate)?
         let completed = 0u64
@@ -208,7 +297,7 @@ pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, 
                 std.sys.Stdio.eprintln("Realtime disconnected, opening a fresh session")
                 std.sys.Clock.sleep(std.time.Duration { ns: retry.to_i64() * 250000000 })
             }
-            let finished = try { attempt(c, mut completed)? } catch {
+            let finished = try { attempt(c, options, mut completed)? } catch {
                 services.Failure { reason } => fail services.Failure { reason },
                 http.WsError.BadUpgrade { status, .. } => {
                     if status < 500 { fail services.Failure { reason: "Realtime upgrade failed (HTTP $status)" } }
@@ -225,4 +314,39 @@ pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, 
             fail services.Failure { reason }
         },
     }
+}
+
+test "speaker protection covers output, restarts and the final 300 ms of room echo" {
+    let guard = EchoGuard { enabled: true }
+    let clip = frames.Audio { pcm: Vec.filled<u8>(640, 9) }
+    assert guard.filter(clip, 0) == clip
+    guard.observe(true, 1000000000)
+    guard.observe(true, 1500000000)
+    guard.observe(false, 1510000000)
+    assert guard.filter(clip, 1799999999).pcm == Vec.filled<u8>(640, 0)
+    assert guard.filter(clip, 1800000000) == clip
+}
+
+test "full duplex passes simultaneous speech at the native voice processing rate" {
+    let guard = EchoGuard {}
+    let clip = frames.Audio { pcm: Vec.filled<u8>(960, 11), rate: 24000 }
+    guard.observe(true, 100)
+    assert guard.filter(clip, 101) == clip
+}
+
+test "Realtime barge-in measures each audio part against physical playback" {
+    let p = Playback {}
+    p.append("first", 0, Vec.filled<u8>(480, 1))?
+    p.append("first", 0, Vec.filled<u8>(480, 2))?
+    p.append("next", 0, Vec.filled<u8>(960, 3))?
+    p.append("next", 1, Vec.filled<u8>(960, 4))?
+    p.append("next", 0, Vec.filled<u8>(480, 5))?
+    assert p.spans.len() == 4
+    assert p.pcm.len() == 3360 && p.pcm.view_of()[480] == 2 && p.pcm.view_of()[2880] == 5
+    p.submitted = 2880
+    // First item heard, then 10 ms of next, none of the second content part.
+    assert p.truncations(1440) == [truncate_event("next", 0, 480), truncate_event("next", 1, 0)]
+    assert p.truncations(0) == [truncate_event("next", 0, 960)]
+    p.submitted = 3360
+    assert p.truncations(0).is_empty()
 }

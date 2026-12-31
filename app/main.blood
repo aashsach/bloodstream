@@ -32,9 +32,27 @@ priv fn demo() needs { std.tasks.Tasks, std.sys.Stdio, services.STTService, serv
 }
 
 pub fn main() fails { std.sys.IoError, services.Failure } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, local.Silero } {
         let args = std.os.args()
         let mode = if args.is_empty() { "demo" } else { args[0].clone() }
+        if args.contains("--simulate") && mode != "local-mock" && mode != "local-transcribe" && mode != "local-realtime" {
+            fail services.Failure { reason: "Unsupported simulation mode" }
+        }
+        let detector: local.Detector = if args.contains("--silero") {
+            if mode != "local-mock" && mode != "local-openai" && mode != "local-transcribe" {
+                fail services.Failure { reason: "--silero requires local-mock, local-openai or local-transcribe" }
+            }
+            let home = env("HOME", "")
+            let root = env("BLOODSTREAM_SILERO_DIR", "$home/.local/share/bloodstream/silero-0.4.0")
+            let threshold = std.num.parse_u64(env("BLOODSTREAM_SILERO_THRESHOLD", "500")) ?? 0
+            try { local.Detector.load(root, threshold)? } catch {
+                services.Failure { reason } => {
+                    std.sys.Stdio.eprintln(reason)
+                    fail services.Failure { reason }
+                },
+            }
+        } else { .Energy }
+        defer { if detector is .Silero(_) { local.Silero.close() } }
         let port = std.num.parse_u16(env("BLOODSTREAM_PORT", "8765")) ?? 8765
         let token = env("BLOODSTREAM_TOKEN", "")
         let persistent = args.contains("--serve")
@@ -48,8 +66,13 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
         let config = websocket.Config { token, persistent, external, capacity, port, echo: mode == "echo", protobuf: args.contains("--protobuf") }
         let stream = mode == "stream-openai" || mode == "stream-mock" || mode == "local-openai" || mode == "local-mock"
         if mode == "local-realtime" || mode == "local-transcribe" {
+            if args.contains("--half-duplex") && args.contains("--headphones") {
+                fail services.Failure { reason: "choose either --half-duplex or --headphones" }
+            }
+            let audio_mode: realtime.AudioMode = if args.contains("--half-duplex") { .HalfDuplex }
+                else if args.contains("--headphones") { .Headphones } else { .Voice }
             provide { realtime.Socket, local.Hardware, local.AudioQueue } {
-                realtime.run(realtime.Options { transcribe: mode == "local-transcribe", simulate: args.contains("--simulate") })?
+                realtime.run(realtime.Options { detector, mode: audio_mode, transcribe: mode == "local-transcribe", simulate: args.contains("--simulate") })?
             }
         } else if stream {
             let scripted = mode == "stream-mock" || mode == "local-mock"
@@ -67,8 +90,16 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     let limit = try { std.num.parse_u64(env("BLOODSTREAM_MAX_TURNS", "0"))? } catch {
                         _ => fail services.Failure { reason: "invalid BLOODSTREAM_MAX_TURNS" },
                     }
+                    if mode == "local-mock" && args.contains("--simulate") {
+                        let input = local.simulated_input(silence)?
+                        provide { local.Simulated(input) } {
+                            streaming.microphone(mut session, mut vad, limit, detector)?
+                            std.sys.Stdio.write_out("completed=${session.completed}\n")?
+                        }
+                        return
+                    }
                     provide { local.Hardware, local.AudioQueue } {
-                        try { streaming.microphone(mut session, mut vad, limit)? } catch {
+                        try { streaming.microphone(mut session, mut vad, limit, detector)? } catch {
                             services.Failure { reason } => {
                                 std.sys.Stdio.eprintln(reason)
                                 fail services.Failure { reason }
@@ -97,7 +128,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     }
                 }
                 else if mode == "echo" || mode == "mock" { websocket.serve(config)? }
-                else { fail services.Failure { reason: "usage: bloodstream [demo|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--protobuf] [--vad] [--serve] [--bind-all]" } }
+                else { fail services.Failure { reason: "usage: bloodstream [demo|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
             }
         }
     }

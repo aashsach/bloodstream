@@ -99,6 +99,8 @@ int32_t bloodstream_play(const uint8_t *src, size_t length, uint32_t rate) {
 
 static struct {
     AudioQueueRef mic, speaker;
+    AudioUnit voice;
+    atomic_uint_fast64_t discard;
     AudioQueueBufferRef output_buffers[QUEUE_DEPTH];
     size_t inflight[QUEUE_DEPTH];
     struct pcm_ring input, output;
@@ -141,21 +143,101 @@ static void on_speaker(void *ctx, AudioQueueRef queue, AudioQueueBufferRef buffe
         refill(queue, buffer);
 }
 
+// Feed both directions through one voice-processing unit. Its render path
+// supplies the echo reference for the microphone path. Neither callback
+// allocates, waits for the network or calls back into Blood.
+static OSStatus voice_input(void *ctx, AudioUnitRenderActionFlags *flags,
+                            const AudioTimeStamp *stamp, UInt32 bus, UInt32 frames,
+                            AudioBufferList *unused) {
+    (void)ctx; (void)unused;
+    if (atomic_load(&duplex.closing) || !frames) return noErr;
+    AudioBufferList list = {.mNumberBuffers = 1, .mBuffers = {{1, frames * 2, NULL}}};
+    OSStatus err = AudioUnitRender(duplex.voice, flags, stamp, bus, frames, &list);
+    AudioBuffer *b = &list.mBuffers[0];
+    if (err || !b->mData || b->mDataByteSize != frames * 2 ||
+        pcm_push(&duplex.input, b->mData, frames * 2) != frames * 2)
+        atomic_store(&duplex.failed, 1);
+    return err;
+}
+
+static OSStatus voice_output(void *ctx, AudioUnitRenderActionFlags *flags,
+                             const AudioTimeStamp *stamp, UInt32 bus, UInt32 frames,
+                             AudioBufferList *list) {
+    (void)ctx; (void)flags; (void)stamp; (void)bus;
+    if (!frames) return noErr;
+    if (!list || list->mNumberBuffers != 1 || !list->mBuffers[0].mData ||
+        list->mBuffers[0].mDataByteSize < frames * 2) {
+        atomic_store(&duplex.failed, 1);
+        return kAudio_ParamError;
+    }
+    AudioBuffer *b = &list->mBuffers[0];
+    b->mDataByteSize = frames * 2;
+    // The previous render block has left the queue. Do not mark the block
+    // we're about to fill as played until the next callback.
+    atomic_store(&duplex.played, atomic_load(&duplex.output.consumed));
+    voice_render(&duplex.output, atomic_load(&duplex.discard), b->mData, frames * 2);
+    return noErr;
+}
+
+static OSStatus start_voice(void) {
+    AudioComponentDescription desc = {
+        .componentType = kAudioUnitType_Output,
+        .componentSubType = kAudioUnitSubType_VoiceProcessingIO,
+        .componentManufacturer = kAudioUnitManufacturer_Apple,
+    };
+    AudioComponent component = AudioComponentFindNext(NULL, &desc);
+    if (!component) return -1;
+    OSStatus err = AudioComponentInstanceNew(component, &duplex.voice);
+    if (err) return err;
+    AudioUnit unit = duplex.voice;
+    UInt32 enabled = 1, bypass = 0;
+    AudioStreamBasicDescription pcm = format(24000);
+    AURenderCallbackStruct input = {voice_input, NULL}, output = {voice_output, NULL};
+#define SET_VOICE(property, scope, bus, value) do { \
+    err = AudioUnitSetProperty(unit, property, scope, bus, &(value), sizeof(value)); \
+    if (err) return err; \
+} while (0)
+    SET_VOICE(kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, enabled);
+    SET_VOICE(kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, enabled);
+    SET_VOICE(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, pcm);
+    SET_VOICE(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, pcm);
+    SET_VOICE(kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, input);
+    SET_VOICE(kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, output);
+    SET_VOICE(kAUVoiceIOProperty_BypassVoiceProcessing, kAudioUnitScope_Global, 1, bypass);
+#undef SET_VOICE
+    err = AudioUnitInitialize(unit);
+    if (err) return err;
+    return AudioOutputUnitStart(unit);
+}
+
 void bloodstream_duplex_close(void) {
-    if (!duplex.mic && !duplex.speaker) return;
+    if (!duplex.mic && !duplex.speaker && !duplex.voice) return;
     atomic_store(&duplex.closing, 1);
+    if (duplex.voice) {
+        AudioOutputUnitStop(duplex.voice);
+        AudioUnitUninitialize(duplex.voice);
+        AudioComponentInstanceDispose(duplex.voice);
+    }
     if (duplex.mic) AudioQueueDispose(duplex.mic, true);
     if (duplex.speaker) AudioQueueDispose(duplex.speaker, true);
     sigaction(SIGINT, &duplex.previous, NULL);
     memset(&duplex, 0, sizeof(duplex));
 }
 
-int32_t bloodstream_duplex_open(void) {
-    if (duplex.mic || duplex.speaker) return -1;
+int32_t bloodstream_duplex_open(int32_t voice) {
+    if (duplex.mic || duplex.speaker || duplex.voice) return -1;
     stop_requested = 0;
     struct sigaction action = {.sa_handler = request_stop};
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGINT, &action, &duplex.previous)) return -1;
+    if (voice) {
+        OSStatus status = start_voice();
+        if (status) {
+            if (duplex.voice) bloodstream_duplex_close();
+            else sigaction(SIGINT, &duplex.previous, NULL);
+        }
+        return status;
+    }
     AudioStreamBasicDescription in = format(16000), out = format(24000);
     OSStatus err = AudioQueueNewInput(&in, on_mic, NULL, NULL, NULL, 0, &duplex.mic);
     if (err) {
@@ -180,14 +262,18 @@ int32_t bloodstream_duplex_stopping(void) {
 }
 
 int32_t bloodstream_duplex_read(uint8_t *dst, size_t n) {
-    if (!duplex.mic || n != MIC_FRAME || atomic_load(&duplex.failed)) return -1;
-    return pcm_pop(&duplex.input, dst, n, 1) == n;
+    if (duplex.voice) {
+        if (n != PLAY_FRAME || atomic_load(&duplex.failed)) return -1;
+        return pcm_pop(&duplex.input, dst, n, 1) == n ? 2 : 0;
+    }
+    if (!duplex.mic || n < MIC_FRAME || atomic_load(&duplex.failed)) return -1;
+    return pcm_pop(&duplex.input, dst, MIC_FRAME, 1) == MIC_FRAME;
 }
 
 int32_t bloodstream_duplex_write(const uint8_t *src, size_t n) {
-    if (!duplex.speaker || !n || n > RING_CAP || n % 2 || atomic_load(&duplex.failed)) return -1;
+    if ((!duplex.speaker && !duplex.voice) || !n || n > RING_CAP || n % 2 || atomic_load(&duplex.failed)) return -1;
     if (pcm_push(&duplex.output, src, n) != n) return 0;
-    if (!duplex.started) {
+    if (!duplex.voice && !duplex.started) {
         for (int i = 0; i < QUEUE_DEPTH; i++) refill(duplex.speaker, duplex.output_buffers[i]);
         if (atomic_load(&duplex.failed) || AudioQueueStart(duplex.speaker, NULL)) return -1;
         duplex.started = 1;
@@ -200,11 +286,15 @@ uint64_t bloodstream_duplex_queued(void) {
 }
 
 int32_t bloodstream_duplex_pending(void) {
-    if (!duplex.speaker || atomic_load(&duplex.failed)) return -1;
+    if ((!duplex.speaker && !duplex.voice) || atomic_load(&duplex.failed)) return -1;
     return atomic_load(&duplex.played) != atomic_load(&duplex.output.produced);
 }
 
 int32_t bloodstream_duplex_interrupt(void) {
+    if (duplex.voice) {
+        atomic_store(&duplex.discard, atomic_load(&duplex.output.produced));
+        return 0;
+    }
     if (!duplex.speaker) return -1;
     if (!duplex.started) return 0;
     atomic_store(&duplex.resetting, 1);
@@ -220,7 +310,7 @@ int32_t bloodstream_duplex_interrupt(void) {
 }
 
 #else
-int32_t bloodstream_duplex_open(void) { return -1; }
+int32_t bloodstream_duplex_open(int32_t voice) { return -1; }
 void bloodstream_duplex_close(void) {}
 int32_t bloodstream_duplex_stopping(void) { return 1; }
 int32_t bloodstream_duplex_read(uint8_t *dst, size_t n) { return -1; }

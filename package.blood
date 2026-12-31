@@ -7,12 +7,13 @@ Package {
         symbols: [
             "bloodstream_rt_connect", "bloodstream_rt_send", "bloodstream_rt_receive", "bloodstream_rt_close",
             "bloodstream_post", "bloodstream_begin", "bloodstream_poll", "bloodstream_cancel",
+            "bloodstream_silero_open", "bloodstream_silero_score", "bloodstream_silero_reset", "bloodstream_silero_close",
             "bloodstream_record", "bloodstream_play",
             "bloodstream_duplex_open", "bloodstream_duplex_read", "bloodstream_duplex_write",
             "bloodstream_duplex_pending", "bloodstream_duplex_interrupt", "bloodstream_duplex_close",
             "bloodstream_duplex_stopping", "bloodstream_duplex_queued"
         ]
-        common: Link { c_sources: ["app/realtime/socket.c", "app/services/openai/post.c", "app/transports/local/device.c"], libs: ["curl"] }
+        common: Link { c_sources: ["app/realtime/socket.c", "app/services/openai/post.c", "app/transports/local/device.c", "app/transports/local/silero.c"], libs: ["curl", "dl"] }
         macos: Link { frameworks: ["AudioToolbox"] }
     }
     deps: [

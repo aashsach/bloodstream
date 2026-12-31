@@ -230,6 +230,15 @@ pub fn Session.sent(mut s: Session, size: u64) needs { std.sys.Clock } {
 
 pub fn Session.drained(s: Session) -> bool { s.turn.finished && s.turn.output.is_empty() }
 
+/// Serialize counters without exposing the conversation or provider configuration.
+pub fn Session.metrics(s: Session, turn: u64) -> str needs { std.sys.Clock } {
+    std.json.encode(Metrics {
+        turn: turn, stt_ms: s.turn.stt_ms, first_token_ms: s.turn.token_ms,
+        first_audio_ms: s.turn.first_ms, total_ms: s.turn.elapsed(),
+        pcm_bytes: s.turn.bytes, interrupted: s.interrupted
+    })
+}
+
 /// Commit only after the transport has drained and the turn can no longer be interrupted.
 pub fn Session.commit(mut s: Session) -> str needs { openai.Curl, std.sys.Clock } {
     assert s.drained()
@@ -238,11 +247,7 @@ pub fn Session.commit(mut s: Session) -> str needs { openai.Curl, std.sys.Clock 
     s.history.push(services.Message { role: "assistant", content: s.turn.answer.clone() })
     s.completed += 1
     let line = if s.json_logs {
-        std.json.encode(Metrics {
-            turn: s.completed, stt_ms: s.turn.stt_ms, first_token_ms: s.turn.token_ms,
-            first_audio_ms: s.turn.first_ms, total_ms: s.turn.elapsed(),
-            pcm_bytes: s.turn.bytes, interrupted: s.interrupted
-        })
+        s.metrics(s.completed)
     } else { "turn=${s.completed} stt_ms=${s.turn.stt_ms} first_token_ms=${s.turn.token_ms} first_audio_ms=${s.turn.first_ms} total_ms=${s.turn.elapsed()} pcm_bytes=${s.turn.bytes} interrupted=${s.interrupted}" }
     s.reset()
     line

@@ -23,6 +23,7 @@ priv fn poll_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFram
 }
 
 priv struct Output {
+    events: bool = false
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     offset: u64 = 0
     due: u64 = 0
@@ -57,7 +58,7 @@ priv fn Output.barge(mut out: Output) fails { services.Failure } {
 priv fn Output.play(mut out: Output, mut s: streaming.Session, protobuf: bool)
     needs { std.sys.Clock, std.sys.Stdio, openai.Curl } fails { services.Failure } {
     let now = std.sys.Clock.now()
-    if !out.bytes.is_empty() || now < out.due { return }
+    if now < out.due { return }
     if s.next() is .Some(clip) {
         let n = clip.pcm.len()
         if protobuf {
@@ -67,9 +68,32 @@ priv fn Output.play(mut out: Output, mut s: streaming.Session, protobuf: bool)
         let start = if now - out.due > 20000000 { now } else { out.due }
         out.due = start + n * 500000000 / 24000
     } else if s.drained() {
+        if out.events {
+            let metrics = s.metrics(s.completed + 1)
+            out.queue(1, "{\"type\":\"metrics\",\"data\":$metrics}")?
+        }
         std.sys.Stdio.eprintln(s.commit())
         out.queue(1, "turn_done")?
     }
+}
+
+priv fn Output.publish(mut out: Output, turn: streaming.Turn, generating: bool, generated: bool, partial: u64, answer: u64)
+    fails { services.Failure } {
+    if !generating && turn.generating {
+        let text = std.json.encode(turn.transcript)
+        out.queue(1, "{\"type\":\"user-transcription\",\"text\":$text,\"final\":true}")?
+        out.queue(1, "{\"type\":\"bot-llm-started\"}")?
+    } else if turn.partial.len() > partial {
+        let full = if turn.transcript.is_empty() { turn.partial.clone() } else { "${turn.transcript} ${turn.partial}" }
+        let text = std.json.encode(full)
+        out.queue(1, "{\"type\":\"user-transcription\",\"text\":$text,\"final\":false}")?
+    }
+    if turn.answer.len() > answer {
+        let delta: str = turn.answer[answer..turn.answer.len()]
+        let text = std.json.encode(delta)
+        out.queue(1, "{\"type\":\"bot-llm-text\",\"text\":$text}")?
+    }
+    if turn.generated && !generated { out.queue(1, "{\"type\":\"bot-llm-stopped\"}")? }
 }
 
 priv fn command(mut s: streaming.Session, mut out: Output, input: frames.Frame, mut vad: audio.Vad, auto: bool)
@@ -87,7 +111,12 @@ priv fn command(mut s: streaming.Session, mut out: Output, input: frames.Frame, 
         .Audio(a) => {
             let clip = audio.resample(a, 16000)?
             if auto {
-                if s.listen(vad.push(clip)?)? { out.barge()? }
+                let event = vad.push(clip)?
+                if s.listen(event)? { out.barge()? }
+                if out.events {
+                    if event is .Start(_) { out.queue(1, "{\"type\":\"user-started-speaking\"}")? }
+                    if event is .End(_) { out.queue(1, "{\"type\":\"user-stopped-speaking\"}")? }
+                }
             } else {
                 if s.turn.submitted { s.interrupt(); out.barge()? }
                 s.append(clip)?
@@ -128,6 +157,8 @@ priv fn Client.begin(mut c: Client, fd: std.os.Fd, token: str) needs { std.sys.N
                 return
             }
             let reply = upgrade(c.rx.view_of()[0..i+4], token)?
+            // Transcript delivery is opt-in per authenticated connection.
+            c.out.events = request.starts_with("GET /events HTTP/1.1\r\n")
             c.out.bytes.push_str(reply)
             c.rx.consume(i+4)
             c.upgraded = true
@@ -174,6 +205,10 @@ priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) ->
         c.closing = true
         return true
     }
+    let generating = c.session.turn.generating
+    let generated = c.session.turn.generated
+    let partial = c.session.turn.partial.len()
+    let answer = c.session.turn.answer.len()
     try { c.session.tick()? } catch {
         services.Failure { reason } => {
             c.session.reset()
@@ -182,7 +217,12 @@ priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) ->
             c.out.queue(1, "error: $reason")?
         },
     }
-    c.out.play(mut c.session, config.protobuf)?
+    // Prior writes must drain. Fresh text and the first PCM may share this tick.
+    let writable = c.out.bytes.is_empty()
+    if c.out.events && c.session.turn.active {
+        c.out.publish(c.session.turn, generating, generated, partial, answer)?
+    }
+    if writable { c.out.play(mut c.session, config.protobuf)? }
     true
 }
 
@@ -222,7 +262,10 @@ pub fn serve_stream(config: Config, mut s: streaming.Session, mut vad: audio.Vad
                 if !config.persistent { return }
             }
         }
-        for _ in 0..32u64 {
+        // Drain the pending burst before sleeping. Bound each pass by the
+        // session limit so existing calls still get a turn under continuous load.
+        let accepted = false
+        for _ in 0..capacity {
             if !config.persistent && clients.len() >= capacity { break }
             let .Some(fd) = accept(listener)? else { break }
             if clients.len() >= capacity {
@@ -230,9 +273,23 @@ pub fn serve_stream(config: Config, mut s: streaming.Session, mut vad: audio.Vad
                 std.sys.Net.close(move fd)?
                 break
             }
+            accepted = true
             sockets.push_linear(move fd)
             clients.push(Client { session: s.clone(), vad: vad.clone(), activity: std.sys.Clock.now() })
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 1500000 })
+        if !accepted { std.sys.Clock.sleep(std.time.Duration { ns: 1500000 }) }
     }
+}
+
+test "voice events encode partial transcripts and escaped token boundaries" {
+    let out = Output { events: true }
+    let turn = streaming.Turn { transcript: "hello", partial: "world", answer: "OK \"yes\"\n" }
+    out.publish(turn, false, false, 0, 3)?
+    let first = http.ws_decode_frame(out.bytes, 4096)
+    let .Frame { frame, consumed } = first else { assert false; return }
+    assert frame.opcode == 1
+    assert std.text.from_utf8_slice(frame.payload)? == "{\"type\":\"user-transcription\",\"text\":\"hello world\",\"final\":false}"
+    out.bytes.consume(consumed)
+    let .Frame { frame: next, .. } = http.ws_decode_frame(out.bytes, 4096) else { assert false; return }
+    assert std.text.from_utf8_slice(next.payload)? == "{\"type\":\"bot-llm-text\",\"text\":\"\\\"yes\\\"\\n\"}"
 }

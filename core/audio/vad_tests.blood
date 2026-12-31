@@ -68,3 +68,16 @@ test "resampling rejects invalid rates, odd lengths and multichannel input" {
     assert (resample(frames.Audio { pcm: [1] }, 24000) ?? bad.clone()) == bad
     assert (resample(frames.Audio { channels: 2, pcm: [0, 1] }, 24000) ?? bad.clone()) == bad
 }
+
+test "external VAD decisions override RMS and retain every pre-roll and ending frame" {
+    let v = Vad { start_frames: 2, end_frames: 1, pre_frames: 1 }
+    assert v.push(block(8000), .Some(false))? == .Quiet
+    assert v.push(block(1), .Some(true))? == .Quiet
+    let event = v.push(block(2), .Some(true))?
+    assert event is .Start(_)
+    if event is .Start(clip) {
+        assert clip.pcm.len() == 1920
+        assert sample(clip.pcm, 0) == 8000 && sample(clip.pcm, 320) == 1 && sample(clip.pcm, 640) == 2
+    }
+    assert v.push(block(9000), .Some(false))? == .End(block(9000))
+}

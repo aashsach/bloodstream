@@ -2,6 +2,7 @@ namespace local
 
 /// One polling owner per device. Capture and playback run independently.
 pub service Duplex {
+    fn start_voice() -> bool
     fn start() fails { services.Failure }
     fn capture_frame() -> Option<frames.Audio> fails { services.Failure }
     fn enqueue(data: [u8]) -> bool fails { services.Failure }
@@ -12,6 +13,7 @@ pub service Duplex {
     fn finish()
 }
 
+pub fn open_voice() -> bool needs { Duplex } { Duplex.start_voice() }
 pub fn open() needs { Duplex } fails { services.Failure } { Duplex.start()? }
 pub fn close() needs { Duplex } { Duplex.finish() }
 pub fn read() -> Option<frames.Audio> needs { Duplex } fails { services.Failure } { Duplex.capture_frame()? }
@@ -31,16 +33,18 @@ pub fn write(clip: frames.Audio) -> bool needs { Duplex } fails { services.Failu
 }
 
 pub layer AudioQueue: Duplex needs { Hardware } {
+    fn start_voice() -> bool { Hardware.duplex_open(1) == 0 }
     fn start() fails { services.Failure } {
-        let code = Hardware.duplex_open()
+        let code = Hardware.duplex_open(0)
         if code != 0 { fail services.Failure { reason: "cannot open macOS audio devices ($code), check microphone permission" } }
     }
     fn capture_frame() -> Option<frames.Audio> fails { services.Failure } {
-        let pcm = Vec.filled<u8>(640, 0)
-        let code = Hardware.duplex_read(mut pcm.items.slice_mut(0, 640))
+        let pcm = Vec.filled<u8>(960, 0)
+        let code = Hardware.duplex_read(mut pcm.items.slice_mut(0, 960))
         if code == 0 { return .None }
+        if code == 2 { return .Some(frames.Audio { pcm, rate: 24000 }) }
         if code != 1 { fail services.Failure { reason: "microphone capture failed ($code)" } }
-        .Some(frames.Audio { pcm })
+        .Some(frames.Audio { pcm: pcm.slice(0, 640) })
     }
     fn enqueue(data: [u8]) -> bool fails { services.Failure } {
         let code = Hardware.duplex_write(data)
@@ -75,6 +79,7 @@ pub service PlaybackLog {
 
 pub layer Simulated(move input: Vec<frames.Audio>): Duplex, PlaybackLog {
     let state: std.sync.Shared<std.sync.Mutex<Simulation>> = std.sync.Shared.new_mutex(Simulation {})
+    fn start_voice() -> bool { false }
     fn start() {
         state.with_mutex { mut s => s = Simulation {} }
     }

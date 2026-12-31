@@ -29,7 +29,9 @@ priv fn speech(data: [u8], threshold: u64) -> bool {
     sum >= threshold * threshold * 320
 }
 
-pub fn Vad.push(mut v: Vad, clip: frames.Audio) -> Event fails { services.Failure } {
+/// Optional external classifiers replace only the per-frame RMS decision.
+/// Keep the same pre-roll, onset, silence and hard turn boundaries.
+pub fn Vad.push(mut v: Vad, clip: frames.Audio, decision: Option<bool> = .None) -> Event fails { services.Failure } {
     if clip.rate != 16000 || clip.channels != 1 || clip.pcm.len() != 640 {
         fail services.Failure { reason: "VAD requires a 20 ms frame at 16 kHz mono PCM16" }
     }
@@ -37,7 +39,7 @@ pub fn Vad.push(mut v: Vad, clip: frames.Audio) -> Event fails { services.Failur
        v.start_frames > 100 || v.end_frames == 0 || v.end_frames > 500 || v.pre_frames > 100 {
         fail services.Failure { reason: "invalid VAD settings" }
     }
-    let voiced = speech(clip.pcm, v.threshold)
+    let voiced = match decision { .Some(value) => value, .None => speech(clip.pcm, v.threshold) }
     if v.active == 0 {
         v.loud = if voiced { v.loud + 1 } else { 0u64 }
         v.pre.push_bytes(clip.pcm)

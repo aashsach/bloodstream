@@ -25,7 +25,7 @@ chat_requests = []
 
 
 @contextmanager
-def client(*args):
+def client(*args, path=""):
     env = dict(os.environ, BLOODSTREAM_PORT="0", OPENAI_API_KEY="dummy",
                OPENAI_STREAM_STT_MODEL="fixture-stt", NO_PROXY="127.0.0.1",
                no_proxy="127.0.0.1", OPENAI_BASE_URL=f"http://127.0.0.1:{http.server_port}/v1")
@@ -34,7 +34,7 @@ def client(*args):
         try:
             line = proc.stdout.readline()
             assert line.startswith("Listening on ws://127.0.0.1:")
-            with connect(line.split()[-1], proxy=None, close_timeout=2) as ws:
+            with connect(line.split()[-1] + path, proxy=None, close_timeout=2) as ws:
                 yield ws
                 ws.send("end")
                 try:
@@ -178,5 +178,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as http:
         assert len(chat_requests) == 2
         assert [m["content"] for m in chat_requests[1][1:]] == [
             "hello hello", "First. Second.", "hello"]
+    # The opt-in metadata stream must not delay playback until the LLM completes.
+    with client("stream-openai", "--vad", path="/events") as ws:
+        first_heard.clear()
+        for _ in range(6):
+            ws.send(PCM)
+        for _ in range(26):
+            ws.send(bytes(640))
+        events = []
+        reply = bytearray()
+        while (frame := ws.recv(timeout=3)) != "turn_done":
+            if isinstance(frame, bytes):
+                reply.extend(frame)
+                if not first_heard.is_set():
+                    assert events[-1] == {"type": "bot-llm-text", "text": "First."}
+                    first_heard.set()
+            else:
+                events.append(json.loads(frame))
+        assert reply == b"ab" * 480 + b"cd" * 480 + b"ef" * 50
+        assert [e["type"] for e in events] == [
+            "user-started-speaking", "user-stopped-speaking",
+            "user-transcription", "user-transcription", "bot-llm-started",
+            "bot-llm-text", "bot-llm-text", "bot-llm-stopped", "metrics",
+        ], events
+        assert events[2] == {"type": "user-transcription", "text": "hel", "final": False}
+        assert events[3] == {"type": "user-transcription", "text": "hello", "final": True}
+        assert events[6]["text"] == " Second."
+        assert events[-1]["data"]["pcm_bytes"] == len(reply)
     http.shutdown()
 print("Continuous VAD, barge-in, cancellation, partial output and history passed")

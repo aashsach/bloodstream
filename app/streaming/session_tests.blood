@@ -21,7 +21,7 @@ test "continuous microphone routes two VAD turns and remembers both" {
         fixture(mut input, 8, 10)
         fixture(mut input, 0, 56)
     }
-    provide { std.sys.Host, openai.Curl, local.Simulated(input) } {
+    provide { std.sys.Host, openai.Curl, local.Silero, local.Simulated(input) } {
         let s = Session { config: openai.Config { key: "" }, scripted: true }
         let vad = audio.Vad.new(600, 25)
         microphone(mut s, mut vad, 2)?
@@ -37,7 +37,7 @@ test "speech onset cuts off a queued answer and rolls back the interrupted excha
     fixture(mut input, 0, 31)
     fixture(mut input, 8, 10)
     fixture(mut input, 0, 56)
-    provide { std.sys.Host, openai.Curl, local.Simulated(input) } {
+    provide { std.sys.Host, openai.Curl, local.Silero, local.Simulated(input) } {
         let s = Session { config: openai.Config { key: "" }, scripted: true }
         let vad = audio.Vad.new(600, 25)
         microphone(mut s, mut vad, 0)?

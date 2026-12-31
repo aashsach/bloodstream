@@ -82,6 +82,19 @@ The original `mock` and `openai` modes run sequentially. Wait for
 `turn_done` before sending another utterance. They only process interruption
 before submission.
 
+### Opt-in voice events
+
+On streaming servers, connect to `ws://127.0.0.1:8765/events` to receive JSON text frames interleaved with PCM and the existing text controls. Use the same authentication as the root endpoint. The default path keeps the original wire format. Only subscribe to events for trusted clients because they include transcript and assistant text.
+
+| JSON `type` | Fields and timing |
+| --- | --- |
+| `user-started-speaking`, `user-stopped-speaking` | Emitted at automatic VAD boundaries with `--vad` |
+| `user-transcription` | Replace interim `text` until `final` is true. Interim text depends on the STT provider. |
+| `bot-llm-started`, `bot-llm-text`, `bot-llm-stopped` | Append each `text` delta. Generation can end before playback finishes. |
+| `metrics` | `data` contains the [turn summary](telemetry.md) just before `turn_done` |
+
+An `interrupted` marker invalidates pending text and playback. The [browser bridge](transports.md) translates these messages into RTVI and derives bot speaking events from the first PCM packet and end of playback.
+
 ### Streaming and interruption
 
 Streaming modes send binary audio in 20 ms chunks with a shorter final

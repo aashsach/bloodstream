@@ -29,13 +29,13 @@ def append(ws):
     return base64.b64decode(msg["audio"], validate=True)
 
 
-def audio(ws, rid, count):
+def audio(ws, rid, count, *, item=None, index=0):
     send(
         ws,
         "response.output_audio.delta",
         response_id=rid,
-        item_id="item-" + rid,
-        content_index=0,
+        item_id=item or "item-" + rid,
+        content_index=index,
         delta=base64.b64encode(b"\x05\x03" * count).decode(),
     )
 
@@ -56,11 +56,36 @@ def conversation(ws):
     assert 0 <= msg["audio_end_ms"] < 2000
     for rid in ["b", "c"]:
         send(ws, "response.created", response={"id": rid})
-        audio(ws, rid, 512)
+        # A single response may span several output items or content parts.
+        audio(ws, rid, 128)
+        audio(ws, rid, 128)
+        if rid == "b":
+            audio(ws, rid, 256, item="second-item")
+        else:
+            audio(ws, rid, 256, index=1)
         send(ws, "response.done", response={"id": rid, "status": "completed"})
         if rid == "b":
             for _ in range(3):
                 append(ws)
+
+
+def speaker(ws):
+    # The simulated mic emits six loud frames each second. Keep the reply
+    # active for more than one cycle, as if the mic picked up its playback.
+    assert any(append(ws))
+    send(ws, "response.created", response={"id": "speaker"})
+    audio(ws, "speaker", 512)
+    for _ in range(3):  # allow already-sent mic frames to reach the fixture
+        append(ws)
+    for _ in range(51):
+        assert append(ws) == bytes(960), "speaker feedback reached server VAD"
+    send(ws, "response.done", response={"id": "speaker", "status": "completed"})
+    for _ in range(12):
+        assert append(ws) == bytes(960), "room echo reached server VAD"
+    assert any(any(append(ws)) for _ in range(55)), "mic never reopened"
+    send(ws, "response.created", response={"id": "next"})
+    audio(ws, "next", 512)
+    send(ws, "response.done", response={"id": "next", "status": "completed"})
 
 
 def transcript(ws):
@@ -130,6 +155,8 @@ def check(case):
             assert ws.ping().wait(3)
             if transcribe:
                 transcript(ws)
+            elif case == "speaker":
+                speaker(ws)
             else:
                 conversation(ws)
             list(ws)
@@ -150,8 +177,11 @@ def check(case):
                     server.socket.getsockname()[1]
                 ),
             }
+            command = [ROOT / "bloodstream", mode, "--simulate"]
+            if case == "conversation":
+                command.append("--headphones")
             result = subprocess.run(
-                [ROOT / "bloodstream", mode, "--simulate"],
+                command,
                 env=env,
                 capture_output=True,
                 check=False,
@@ -179,5 +209,5 @@ def check(case):
 
 
 if __name__ == "__main__":
-    for scenario in ("conversation", "transcript", "error"):
+    for scenario in ("speaker", "conversation", "transcript", "error"):
         check(scenario)
