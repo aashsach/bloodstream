@@ -1,0 +1,73 @@
+namespace runtime
+
+/// Monotonic nanoseconds are supplied by the driver. No sleeps or wall clock
+/// dependencies in the state machine. Re-arming a name replaces its deadline.
+priv struct Timer {
+    name: str
+    start: u64
+    delay: u64
+    turn_scoped: bool
+}
+
+pub fn Agent.arm(mut a: Agent, name: str, now: u64, delay_ns: u64, turn_scoped: bool = false)
+    fails { services.Failure } {
+    if a.phase is .Closed | .Failed || (turn_scoped && !a.active) || name.is_empty() {
+        fail services.Failure { reason: "invalid agent timer" }
+    }
+    let timer = Timer { name: name.clone(), start: now, delay: delay_ns, turn_scoped }
+    for i in 0..a.timers.len() {
+        if a.timers[i].name == name { a.timers[i] = timer; return }
+    }
+    if a.timers.len() >= 16 { fail services.Failure { reason: "agent timer limit" } }
+    a.timers.push(timer)
+}
+
+pub fn Agent.expired(a: Agent, name: str, now: u64) -> bool {
+    for timer in a.timers {
+        if timer.name == name { return now >= timer.start && now - timer.start >= timer.delay }
+    }
+    false
+}
+
+/// Earliest absolute monotonic deadline for an external event loop.
+/// There are at most sixteen named timers per session.
+pub fn Agent.next_deadline(a: Agent) -> u64 {
+    let due = std.u64.MAX
+    for timer in a.timers {
+        due = std.num.min(due, std.u64.saturating_add(timer.start, timer.delay))
+    }
+    due
+}
+
+pub fn Agent.disarm(mut a: Agent, name: str) {
+    for i in 0..a.timers.len() {
+        if a.timers[i].name == name {
+            let _ = a.timers.swap_remove(i) ?? { return }
+            return
+        }
+    }
+}
+
+priv fn forget_turn_timers(mut a: Agent) {
+    let i = a.timers.len()
+    while i > 0 {
+        i -= 1
+        if a.timers[i].turn_scoped { let _ = a.timers.swap_remove(i) ?? { return } }
+    }
+}
+
+/// Consume one deadline. A periodic timer coalesces missed intervals into one
+/// tick and keeps the original cadence. Zero means one-shot.
+pub fn Agent.take_due(mut a: Agent, name: str, now: u64, period_ns: u64 = 0) -> bool {
+    if !a.expired(name, now) { return false }
+    if period_ns == 0 { a.disarm(name); return true }
+    for i in 0..a.timers.len() {
+        if a.timers[i].name == name {
+            let elapsed = now - a.timers[i].start
+            a.timers[i].start = now - (elapsed - a.timers[i].delay) % period_ns
+            a.timers[i].delay = period_ns
+            return true
+        }
+    }
+    false
+}

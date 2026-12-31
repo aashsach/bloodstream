@@ -38,7 +38,10 @@ test "VAD rejects malformed input, avoids false starts and bounds prolonged spee
     let loud = block(1000)
     assert v.push(loud)? == .Start(loud.clone())
     for _ in 1..2999u64 { assert v.push(loud)? is .Speech(_) }
-    assert v.push(loud)? == .End(loud.clone())
+    assert v.push(loud)? == .Limit(loud.clone())
+    assert v.push(loud)? == .Speech(loud.clone())
+    for _ in 0..24u64 { assert v.push(block(0))? is .Speech(_) }
+    assert v.push(block(0))? is .End(_)
     let invalid = Vad { threshold: 0 }
     assert (invalid.push(loud) ?? .Quiet) == .Quiet
 }

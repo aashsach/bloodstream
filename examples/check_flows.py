@@ -60,6 +60,9 @@ def run(*replies, success):
                     "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
                     "OPENAI_API_KEY": "fixture-key",
                     "OPENAI_LLM_MODEL": "fixture-model",
+                    # Text flows must never require audio credentials.
+                    "BLOODSTREAM_STT": "deepgram",
+                    "BLOODSTREAM_TTS": "cartesia",
                 },
                 text=True,
                 capture_output=True,

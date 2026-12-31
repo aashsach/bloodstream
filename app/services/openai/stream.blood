@@ -5,15 +5,16 @@ pub enum Event {
     Pending,
     Delta(str),
     Audio(Vec<u8>),
-    Done(str)
+    Done(str),
+    Reply(flows.Reply)
 }
 
 @derive(Copy, Eq)
-priv enum Kind { Transcription, Chat, Speech, Deepgram }
+priv enum Kind { Transcription, Chat, Speech, Deepgram, Flow }
 
-/// One outstanding request. Keep it on the owning dispatcher until done
-/// and call cancel on early exit. A new request replaces the previous one.
-pub struct Stream {
+/// A stream owns at most one native request. A new request replaces the
+/// previous one. Keep the stream on its dispatcher and release it on exit.
+pub linear struct Stream {
     priv id: u64 = 0
     priv kind: Kind = .Chat
     priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -24,9 +25,24 @@ pub struct Stream {
 
 pub fn Stream.new() -> Stream { Stream {} }
 
+/// An SSE packet may contain several events. Consume complete lines before
+/// sleeping, but wait for the socket when a line or PCM sample is split.
+pub fn Stream.wait_ns(s: Stream) -> u64 needs { Curl } {
+    if s.id == 0 { return std.u64.MAX }
+    let n = s.bytes.len()
+    if s.kind is .Transcription | .Chat {
+        if n > 0 && std.bytes.find_byte(s.bytes, 0, n, 10) < n { return 0 }
+    } else if s.kind == .Speech && n >= 2 { return 0 }
+    Curl.wait_ns(s.id)
+}
+
+pub fn Stream.release(move s: Stream) needs { Curl } {
+    let Stream { id, .. } = move s
+    if id != 0 { Curl.cancel(id) }
+}
+
 pub fn Stream.cancel(mut s: Stream) needs { Curl } {
-    if s.id != 0 { Curl.cancel(s.id) }
-    s = Stream {}
+    Stream.release(std.mem.replace(mut s, Stream.new()))
 }
 
 priv fn start(mut s: Stream, kind: Kind, r: Request)
@@ -56,6 +72,15 @@ pub fn Stream.chat(mut s: Stream, c: Config, history: Vec<services.Message>)
     start(mut s, .Chat, standard(c, "/chat/completions", body, "", JSON)?)?
 }
 
+/// Poll a complete model reply without blocking other sessions. Never expose
+/// partial function arguments to a handler, even if the network stalls.
+pub fn Stream.flow(mut s: Stream, c: Config, request: flows.Request)
+    needs { Curl } fails { services.Failure } {
+    s.cancel()
+    let body = flow_body(c.llm, request)?
+    start(mut s, .Flow, standard(c, "/chat/completions", body, "", JSON)?)?
+}
+
 pub fn Stream.speak(mut s: Stream, c: Config, text: str)
     needs { Curl } fails { services.Failure } {
     s.cancel()
@@ -77,6 +102,7 @@ priv fn message(data: str, kind: Kind) -> Event fails { std.json.Bad, services.F
     }
     let choices = root.field("choices")?
     if choices.next_elem()? is .Some(choice) {
+        check_finish(choice)?
         let delta = choice.field("delta")?
         if delta.opt_str("content")? is .Some(text) { return .Delta(text.clone()) }
     }
@@ -91,7 +117,7 @@ priv fn completed(text: str) -> Event fails { services.Failure } {
 // Assemble complete SSE lines before decoding UTF-8. A single network read
 // can split a multibyte codepoint, contain several events, or both.
 priv fn next_event(mut s: Stream) -> Event fails { services.Failure } {
-    if s.kind == .Deepgram { return .Pending }
+    if s.kind == .Deepgram || s.kind == .Flow { return .Pending }
     if s.kind == .Speech {
         let n = s.bytes.len() / 2 * 2
         if n == 0 { return .Pending }
@@ -136,6 +162,7 @@ priv fn accept(mut s: Stream, data: [u8]) -> Event fails { services.Failure } {
 }
 
 priv fn eof(s: Stream) -> Event fails { services.Failure } {
+    if s.kind == .Flow { return .Reply(flow_reply(s.bytes)?) }
     if s.kind == .Deepgram { return .Done(transcript(s.bytes)?) }
     if s.kind == .Speech && s.received > 0 && s.bytes.is_empty() { return .Done("") }
     fail services.Failure { reason: "empty or truncated provider stream" }
@@ -158,6 +185,6 @@ pub fn Stream.poll(mut s: Stream) -> Event needs { Curl } fails { services.Failu
             event = eof(s)?
         }
     }
-    if event is .Done(_) { s.cancel() }
+    if event is .Done(_) | .Reply(_) { s.cancel() }
     event
 }

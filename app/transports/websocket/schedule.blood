@@ -1,0 +1,94 @@
+namespace websocket
+
+// Stable session IDs survive swap-remove. The timer heap uses only dense
+// client indices, so its memory stays bounded by the connection limit.
+priv struct Index {
+    slots: Map<u64, u64> = Map.new<u64, u64>()
+    timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+}
+
+priv fn remove_slot(mut index: Index, id: u64, moved: u64, last: u64) {
+    let .Some(slot) = index.slots.remove(id) else { return }
+    if slot != last {
+        index.slots.insert(moved, slot)
+        let due = index.timers.due_of(last)
+        index.timers.set(slot, due)
+    }
+    index.timers.set(last, .None)
+}
+
+priv fn enqueue(mut c: Client, mut ready: Vec<u64>) {
+    if !c.queued {
+        ready.push(c.session.life.session)
+        c.queued = true
+    }
+}
+
+/// Each connection contributes one deadline. Ready buffered work gets the next
+/// iteration. A blocked write waits for writable readiness or its stall limit.
+priv fn schedule_client(mut c: Client, fd: std.os.Fd, mut poll: std.sys.Poller) -> u64
+    needs { std.sys.Clock, std.sys.Poll, openai.Curl } fails { std.sys.IoError } {
+    let writing = !c.out.bytes.is_empty()
+    if c.writing != writing {
+        let interest = std.sys.Interest.of(.Readable)
+        if writing { interest = interest.with(.Writable) }
+        let token = std.sys.Token { raw: c.session.life.session }
+        std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, interest)?
+        c.writing = writing
+    }
+    let now = std.sys.Clock.now()
+    let due = c.session.life.next_deadline()
+    if writing {
+        if c.out.stalled_since == 0 { c.out.stalled_since = now }
+        let stalled = c.out.stalled_since + 10000000000
+        if c.closing { return stalled }
+        due = std.num.min(due, stalled)
+    } else if c.session.turn.finished || c.session.turn.output.len() >= 960 {
+        due = std.num.min(due, c.out.due)
+    }
+    if c.again || ((c.ending || c.session.ended()) && !c.session.turn.submitted) { return 0 }
+    std.num.min(due, std.u64.saturating_add(now, c.session.wait_ns()))
+}
+
+test "dense timer slots move with the last connection on removal" {
+    let index = Index {}
+    index.slots.insert(8, 0)
+    index.slots.insert(12, 1)
+    index.timers.set(0, .Some(1))
+    index.timers.set(1, .Some(9))
+    remove_slot(mut index, 8, 12, 1)
+    assert !index.slots.contains(8) && index.slots.lookup(12) == .Some(0)
+    assert index.timers.due_of(1).is_none() && index.timers.due_of(0) == .Some(9)
+    remove_slot(mut index, 12, 12, 0)
+    assert index.timers.len() == 0 && index.slots.is_empty()
+}
+
+test "a client sleeps until its deadline and only watches writes under backpressure" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Fixed, openai.Curl } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let fd = std.os.from_raw(42)
+        defer { let _ = std.os.into_raw(move fd) }
+        let read = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 3 }, read)?
+        let options = streaming.Options { scripted: true, config: openai.Config { key: "" } }
+        let c = Client { session: incoming_session(options, 3)?, vad: audio.Vad.new(600, 25) }
+        defer release_client(move c)
+        assert schedule_client(mut c, fd, mut poll)? == 5000000000
+        c.session.life.arm("socket", 0, 180000000000)?
+        c.out.bytes.push_str("pending")
+        assert schedule_client(mut c, fd, mut poll)? == 10000000000
+        assert std.sys.test_poll_interest(poll, 42) == .Some(read.with(.Writable))
+        c.out.bytes.clear()
+        c.session.turn.output.push_bytes(Vec.filled<u8>(960, 0))
+        c.out.due = 20000000
+        assert schedule_client(mut c, fd, mut poll)? == 20000000
+        assert std.sys.test_poll_interest(poll, 42) == .Some(read)
+        c.again = true
+        assert schedule_client(mut c, fd, mut poll)? == 0
+        let ready: Vec<u64> = []
+        enqueue(mut c, mut ready)
+        enqueue(mut c, mut ready)
+        assert ready == [3u64]
+    }
+}

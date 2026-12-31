@@ -1,13 +1,14 @@
 namespace flows
 
-/// Each manager owns a single conversation. State never becomes model input implicitly.
-pub fn start(graph: Graph, state: Map<str, str> = Map.new<str, str>()) -> Manager
+/// Share graph definitions across the turns of one session. State never
+/// becomes model input implicitly. Use distinct session IDs for external queues.
+pub fn start(graph: Graph, state: Map<str, str> = Map.new<str, str>(), session_id: u64 = 0) -> Manager
     needs { Handlers } fails { services.Failure } {
     validate(graph)?
-    let m = Manager { graph: graph.clone(), current: graph.initial.clone(), state: state.clone() }
     let first = resolve(graph, graph.initial)?
-    actions(mut m, first.pre)?
-    m
+    let initial = state.clone()
+    actions(mut initial, first.name, first.pre)?
+    Manager { graph: graph.clone(), current: first.name, state: initial, session_id }
 }
 
 pub fn Manager.node(m: Manager) -> str { m.current.clone() }
@@ -15,101 +16,63 @@ pub fn Manager.finished(m: Manager) -> bool { m.ended }
 pub fn Manager.value(m: Manager, key: str) -> Option<str> { m.state.lookup(key) }
 pub fn Manager.messages(m: Manager) -> Vec<Entry> { m.history.clone() }
 
-priv fn actions(mut m: Manager, names: [str]) needs { Handlers } fails { services.Failure } {
-    for name in names { m.state = Handlers.action(m.current, name, m.state)? }
+priv fn actions(mut state: Map<str, str>, current: str, names: [str]) needs { Handlers } fails { services.Failure } {
+    for name in names { state = Handlers.action(current, name, state)? }
 }
 
-priv fn enter(mut m: Manager, target: str) needs { Handlers } fails { services.Failure } {
+priv fn enter(mut p: Pending, m: Manager, target: str) needs { Handlers } fails { services.Failure } {
     let next = resolve(m.graph, target)?
-    let previous = resolve(m.graph, m.current)?
-    actions(mut m, previous.post)?
-    m.current = next.name
-    if next.context == .Reset { m.history = [] }
-    actions(mut m, next.pre)?
+    let previous = resolve(m.graph, p.current)?
+    actions(mut p.state, p.current, previous.post)?
+    p.current = next.name
+    p.entered = true
+    if next.context == .Reset {
+        p.entries = []
+        p.reset = true
+    }
+    actions(mut p.state, p.current, next.pre)?
 }
 
 /// Explicit routing and handler-driven transitions use the same lifecycle.
 pub fn Manager.transition(mut m: Manager, target: str) needs { Handlers } fails { services.Failure } {
-    if m.ended { fail services.Failure { reason: "flow ended" } }
-    let draft = m.clone()
-    enter(mut draft, target)?
-    m = draft
+    let p = draft(m, "")?
+    enter(mut p, m, target)?
+    p.ready = true
+    m.commit(move p)?
 }
 
 /// Closing is idempotent, including after a terminal reply.
 pub fn Manager.close(mut m: Manager) needs { Handlers } fails { services.Failure } {
     if m.ended { return }
-    let draft = m.clone()
     let node = resolve(m.graph, m.current)?
-    actions(mut draft, node.post)?
-    draft.ended = true
-    m = draft
+    let state = m.state.clone()
+    actions(mut state, m.current, node.post)?
+    m.state = state
+    m.ended = true
+    m.revision += 1
 }
 
-priv fn check_call(node: Node, call: Call) fails { services.Failure } {
-    if call.id.trim().is_empty() || !is_object(call.arguments) {
-        fail services.Failure { reason: "invalid tool call" }
-    }
-    for tool in node.tools {
-        if tool.name == call.name { return }
-    }
-    fail services.Failure { reason: "tool unavailable in current node" }
-}
-
-priv fn respond(mut m: Manager, opening: bool) -> str needs { Model, Handlers } fails { services.Failure } {
-    let seen = Set.new<str>()
-    let entered = opening
+/// Synchronous users drive the same state machine as a streaming dispatcher.
+priv fn complete(mut p: Pending, m: Manager) -> str needs { Handlers, Model } fails { services.Failure } {
     loop {
-        let node = resolve(m.graph, m.current)?
-        if entered && node.wait_for_user { node.tools = [] }
-        let request = Request { prompt: node.prompt.clone(), tools: node.tools.clone(), history: m.history.clone() }
-        match Model.complete(request)? {
-            .Text(text) => {
-                if text.trim().is_empty() { fail services.Failure { reason: "empty flow reply" } }
-                m.history.push(Entry { role: "assistant", content: text.clone() })
-                if node.terminal {
-                    actions(mut m, node.post)?
-                    m.ended = true
-                }
-                return text.clone()
-            },
-            .Invoke(call) => {
-                if seen.len() >= m.graph.max_calls { fail services.Failure { reason: "flow tool limit reached" } }
-                check_call(node, call)?
-                if !seen.insert(call.id.clone()) { fail services.Failure { reason: "duplicate tool call" } }
-                let result = Handlers.invoke(m.current, call, m.state)?
-                m.state = result.state
-                m.history.push(Entry { role: "assistant", content: "", call: .Some(call.clone()) })
-                m.history.push(Entry { role: "tool", content: result.content, call_id: call.id.clone() })
-                if result.next is .Some(name) {
-                    enter(mut m, name)?
-                    entered = true
-                }
-            },
-        }
+        let reply = Model.complete(p.request(m)?)?
+        if p.resume(m, reply)? is .Some(text) { return text.clone() }
     }
 }
 
-priv fn apply_turn(mut m: Manager, text: str) -> str needs { Handlers, Model } fails { services.Failure } {
-    if m.ended { fail services.Failure { reason: "flow ended" } }
-    if text.trim().is_empty() { fail services.Failure { reason: "empty user message" } }
-    m.history.push(Entry { role: "user", content: text.clone() })
-    respond(mut m, false)?
-}
-
-/// Commit only after a complete response. External actions must handle their own retries.
 pub fn Manager.turn(mut m: Manager, text: str) -> str needs { Handlers, Model } fails { services.Failure } {
-    let draft = m.clone()
-    let answer = apply_turn(mut draft, text)?
-    m = draft
+    let pending = begin(m, text)?
+    let answer = complete(mut pending, m)?
+    m.commit(move pending)?
     answer
 }
 
 /// Generate the opening line without adding a synthetic user message.
 pub fn Manager.greet(mut m: Manager) -> str needs { Handlers, Model } fails { services.Failure } {
     if m.ended || !m.history.is_empty() { fail services.Failure { reason: "expected a fresh flow context" } }
-    let draft = m.clone()
-    let answer = respond(mut draft, true)?
-    m = draft
+    let pending = draft(m, "")?
+    pending.entered = true
+    let answer = complete(mut pending, m)?
+    m.commit(move pending)?
     answer
 }

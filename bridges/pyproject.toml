@@ -1,6 +1,6 @@
 [project]
 name = "bloodstream-bridges"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 requires-python = ">=3.11,<3.15"
 dependencies = ["websockets>=15,<18", "audioop-lts>=0.2.1; python_version >= '3.13'"]

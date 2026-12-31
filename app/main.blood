@@ -5,21 +5,22 @@ priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
     fallback.clone()
 }
 
-priv fn provider(stream: bool) -> openai.Config needs { std.sys.Env, std.sys.Stdio } fails { services.Failure } {
+priv fn provider(stream: bool, audio_enabled: bool = true) -> openai.Config needs { std.sys.Env, std.sys.Stdio } fails { services.Failure } {
     let defaults = openai.Config { key: env("OPENAI_API_KEY", "") }
     if defaults.key.is_empty() {
         std.sys.Stdio.eprintln("Set OPENAI_API_KEY before running this mode.")
         fail services.Failure { reason: "missing API key" }
     }
     let model = if stream { env("OPENAI_STREAM_STT_MODEL", "gpt-4o-mini-transcribe") } else { env("OPENAI_STT_MODEL", defaults.stt) }
-    openai.select(openai.Config {
+    let config = openai.Config {
         base: env("OPENAI_BASE_URL", defaults.base),
         stt: model,
         llm: env("OPENAI_LLM_MODEL", defaults.llm),
         tts: env("OPENAI_TTS_MODEL", defaults.tts),
         voice: env("OPENAI_VOICE", defaults.voice),
         ..defaults
-    })?
+    }
+    if audio_enabled { openai.select(move config)? } else { config }
 }
 
 priv fn demo() needs { std.tasks.Tasks, std.sys.Stdio, services.STTService, services.LLMService, services.TTSService }
@@ -65,6 +66,8 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
         }
         let config = websocket.Config { token, persistent, external, capacity, port, echo: mode == "echo", protobuf: args.contains("--protobuf") }
         let stream = mode == "stream-openai" || mode == "stream-mock" || mode == "local-openai" || mode == "local-mock"
+        let booking_flow = args.contains("--booking")
+        if booking_flow && !stream { fail services.Failure { reason: "--booking requires a streaming mode" } }
         if mode == "flow-demo" || mode == "flow-openai" || mode == "local-flow" {
             try {
                 if mode == "flow-demo" {
@@ -73,7 +76,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                         else { booking.conversation(args[1..args.len()])? }
                     }
                 } else {
-                    let c = provider(false)?
+                    let c = provider(false, mode == "local-flow")?
                     provide { openai.Curl, openai.FlowChat(c.clone()) } {
                         if mode == "local-flow" {
                             provide { openai.Speech(c.clone()), openai.Voice(c.clone()), local.Hardware, local.DefaultDevice } {
@@ -104,7 +107,12 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
         } else if stream {
             let scripted = mode == "stream-mock" || mode == "local-mock"
             let c = if scripted { openai.Config { key: "" } } else { provider(true)? }
-            let session = streaming.Session { config: c, scripted, json_logs: env("BLOODSTREAM_JSON_LOGS", "") == "1" }
+            let timeout = std.num.parse_u64(env("BLOODSTREAM_TURN_TIMEOUT_MS", "120000")) ?? 0
+            if timeout == 0 || timeout > 3600000 { fail services.Failure { reason: "invalid turn timeout" } }
+            let options = streaming.Options {
+                config: c, scripted, booking_flow, timeout_ns: timeout * 1000000,
+                json_logs: env("BLOODSTREAM_JSON_LOGS", "") == "1"
+            }
             let threshold = std.num.parse_u64(env("BLOODSTREAM_VAD_THRESHOLD", "600")) ?? 0
             let silence = std.num.parse_u64(env("BLOODSTREAM_VAD_END_FRAMES", "25")) ?? 0
             if threshold == 0 || threshold > 32768 || silence == 0 || silence > 500 {
@@ -112,8 +120,10 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                 fail services.Failure { reason: "invalid VAD settings" }
             }
             let vad = audio.Vad.new(threshold, silence)
-            provide { openai.Curl } {
+            provide { openai.Curl, std.tasks.PoolTasks } {
                 if mode.starts_with("local-") {
+                    let session = streaming.open(options, 1)?
+                    defer streaming.Session.release(move session)
                     let limit = try { std.num.parse_u64(env("BLOODSTREAM_MAX_TURNS", "0"))? } catch {
                         _ => fail services.Failure { reason: "invalid BLOODSTREAM_MAX_TURNS" },
                     }
@@ -134,7 +144,9 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                         }
                     }
                 } else {
-                    websocket.serve_stream(config, mut session, mut vad, args.contains("--vad"))?
+                    provide { websocket.CurlEvents } {
+                        websocket.serve_stream(config, options, vad, args.contains("--vad"))?
+                    }
                 }
             }
         } else if mode == "openai" {
@@ -155,7 +167,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     }
                 }
                 else if mode == "echo" || mode == "mock" { websocket.serve(config)? }
-                else { fail services.Failure { reason: "usage: bloodstream [demo|flow-demo|flow-openai|local-flow|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
+                else { fail services.Failure { reason: "usage: bloodstream [demo|flow-demo|flow-openai|local-flow|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--booking] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
             }
         }
     }

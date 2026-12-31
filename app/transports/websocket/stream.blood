@@ -1,18 +1,8 @@
 namespace websocket
 
-/// Read at most one message per pump, allowing provider requests to make progress
-/// even when a client sends only a partial WebSocket frame.
-priv fn poll_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame>
-    needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+priv fn decode_input(mut rx: std.bytes.Bytes) -> Option<http.WsFrame> fails { services.Failure } {
     match http.ws_decode_frame(rx, audio.MAX_INPUT + 1024) {
-        .Incomplete => {
-            let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
-                std.sys.IoError { kind: .WouldBlock, .. } => { return .None },
-                _ => ?,
-            }
-            if n == 0 { return .Some(http.WsFrame { fin: true, opcode: 8, payload: [] }) }
-            .None
-        },
+        .Incomplete => .None,
         .Frame { frame, consumed } => {
             if !frame.masked || !frame.fin { fail services.Failure { reason: "expected masked, unfragmented frame" } }
             rx.consume(consumed)
@@ -20,6 +10,22 @@ priv fn poll_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFram
         },
         _ => fail services.Failure { reason: "bad WebSocket frame" },
     }
+}
+
+/// Decode the bytes just read before advancing a provider or playing a chunk.
+/// An interrupt can arrive in the same readiness batch as a tool completion.
+priv fn poll_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame>
+    needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+    if !rx.is_empty() {
+        let frame = decode_input(mut rx)?
+        if frame.is_some() { return frame }
+    }
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return .None },
+        _ => ?,
+    }
+    if n == 0 { return .Some(http.WsFrame { fin: true, opcode: 8, payload: [] }) }
+    decode_input(mut rx)?
 }
 
 priv struct Output {
@@ -34,7 +40,7 @@ priv fn Output.flush(mut out: Output, fd: std.os.Fd) needs { std.sys.Net, std.sy
     if out.bytes.is_empty() { return }
     let now = std.sys.Clock.now()
     if out.stalled_since == 0 { out.stalled_since = now }
-    if now - out.stalled_since > 10000000000 { fail services.Failure { reason: "WebSocket write timeout" } }
+    if now - out.stalled_since >= 10000000000 { fail services.Failure { reason: "WebSocket write timeout" } }
     let n = try { std.sys.Net.send_from(fd, out.bytes, out.offset)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => { return },
         _ => ?,
@@ -68,11 +74,18 @@ priv fn Output.play(mut out: Output, mut s: streaming.Session, protobuf: bool)
         let start = if now - out.due > 20000000 { now } else { out.due }
         out.due = start + n * 500000000 / 24000
     } else if s.drained() {
+        // Anchor the next reply to its own first sample.
+        out.due = 0
         if out.events {
             let metrics = s.metrics(s.completed + 1)
             out.queue(1, "{\"type\":\"metrics\",\"data\":$metrics}")?
         }
-        std.sys.Stdio.eprintln(s.commit())
+        std.sys.Stdio.eprintln(s.commit()?)
+        if out.events && s.flow is .Some(m) {
+            let node = std.json.encode(m.node())
+            let ended = std.json.encode(m.finished())
+            out.queue(1, "{\"type\":\"flow-node\",\"node\":$node,\"ended\":$ended}")?
+        }
         out.queue(1, "turn_done")?
     }
 }
@@ -128,15 +141,19 @@ priv fn command(mut s: streaming.Session, mut out: Output, input: frames.Frame, 
 
 // Each connection has private VAD, history, buffers, timing and provider handles.
 // File descriptors stay in a parallel linear vector with the same swap-remove order.
-priv struct Client {
+priv linear struct Client {
     session: streaming.Session
     vad: audio.Vad
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     out: Output = Output {}
+    result: Option<streaming.ToolEvent> = .None
+    queued: bool = false
+    writing: bool = false
+    again: bool = false
+    reject: bool = false
     upgraded: bool = false
     ending: bool = false
     closing: bool = false
-    activity: u64
 }
 
 priv fn Client.begin(mut c: Client, fd: std.os.Fd, token: str) needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
@@ -149,6 +166,12 @@ priv fn Client.begin(mut c: Client, fd: std.os.Fd, token: str) needs { std.sys.N
     for i in start..c.rx.len() {
         if i + 4 > c.rx.len() { break }
         if std.bytes.load_u32_le(c.rx, i) == 0x0a0d0a0d {
+            if c.reject {
+                c.out.bytes.push_str("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                c.upgraded = true
+                c.closing = true
+                return
+            }
             let request = std.text.from_utf8_slice(c.rx.view_of()[0..i+4]) ?? ""
             if request.starts_with("GET /healthz HTTP/1.1\r\n") {
                 c.out.bytes.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -158,7 +181,11 @@ priv fn Client.begin(mut c: Client, fd: std.os.Fd, token: str) needs { std.sys.N
             }
             let reply = upgrade(c.rx.view_of()[0..i+4], token)?
             // Transcript delivery is opt-in per authenticated connection.
-            c.out.events = request.starts_with("GET /events HTTP/1.1\r\n")
+            let booking_events = request.starts_with("GET /booking/events HTTP/1.1\r\n")
+            if booking_events || request.starts_with("GET /booking HTTP/1.1\r\n") {
+                c.session.enable_booking()?
+            }
+            c.out.events = booking_events || request.starts_with("GET /events HTTP/1.1\r\n")
             c.out.bytes.push_str(reply)
             c.rx.consume(i+4)
             c.upgraded = true
@@ -173,15 +200,25 @@ priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) ->
     fails { std.sys.IoError, services.Failure } {
     let now = std.sys.Clock.now()
     if !c.upgraded {
-        if now - c.activity > 5000000000 { return false }
+        if c.session.life.expired("socket", now) { return false }
         c.begin(fd, config.token)?
+        if c.upgraded {
+            c.again = !c.rx.is_empty()
+            c.session.life.arm("socket", now, 180000000000)?
+        }
         return true
     }
     c.out.flush(fd)?
     if c.closing { return !c.out.bytes.is_empty() }
-    if now - c.activity > 180000000000 { return false }
+    if (c.ending || c.session.ended()) && !c.session.turn.submitted {
+        c.out.queue(8, [3, 232])?
+        c.closing = true
+        return true
+    }
+    if c.session.life.expired("socket", now) { return false }
     if poll_frame(fd, mut c.rx)? is .Some(wire) {
-        c.activity = now
+        c.again = !c.rx.is_empty()
+        c.session.life.arm("socket", now, 180000000000)?
         if wire.opcode == 8 {
             c.out.queue(8, [3, 232])?
             c.closing = true
@@ -191,7 +228,7 @@ priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) ->
         if wire.opcode == 10 { return true }
         let input = incoming(wire, config.protobuf)?
         if input is .Cancel { c.session.interrupt(); c.ending = true }
-        else if input is .End { c.ending = true }
+        else if input is .End { c.session.life.drain(); c.ending = true }
         else if !c.ending {
             try {
                 command(mut c.session, mut c.out, input, mut c.vad, auto)?
@@ -209,7 +246,13 @@ priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) ->
     let generated = c.session.turn.generated
     let partial = c.session.turn.partial.len()
     let answer = c.session.turn.answer.len()
-    try { c.session.tick()? } catch {
+    try {
+        if c.result.is_some() && !c.session.life.expired("turn", now) {
+            let .Some(event) = std.mem.replace(mut c.result, .None) else { return false }
+            provide { booking.Handlers } { let _ = c.session.deliver(move event)? }
+        }
+        c.session.tick()?
+    } catch {
         services.Failure { reason } => {
             c.session.reset()
             c.vad = audio.Vad.new(c.vad.threshold, c.vad.end_frames)
@@ -222,63 +265,29 @@ priv fn Client.step(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) ->
     if c.out.events && c.session.turn.active {
         c.out.publish(c.session.turn, generating, generated, partial, answer)?
     }
-    if writable { c.out.play(mut c.session, config.protobuf)? }
+    if writable {
+        c.out.play(mut c.session, config.protobuf)?
+        c.out.flush(fd)?
+    }
     true
 }
 
-priv fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
-    try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => .None,
-        _ => ?,
-    }
-}
-
-pub fn serve_stream(config: Config, mut s: streaming.Session, mut vad: audio.Vad, auto: bool)
+/// Keep moving while bytes or turn stages progress. A partial frame or an
+/// outstanding provider request yields immediately. Bound work per client so
+/// even a continuous sender has to give other sessions a turn.
+priv fn pump(mut c: Client, fd: std.os.Fd, config: Config, auto: bool) -> bool
     needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio }
-    fails { std.sys.IoError } {
-    let host = if config.external { 0u32 } else { 0x7f000001u32 }
-    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: host }, port: config.port }
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
-    defer std.sys.Net.close(move listener)?
-    std.sys.Net.set_nonblocking(listener, true)?
-    let address = if config.external { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.write_out("Listening on ws://${address}:${std.sys.Net.local_port(listener)?}\n")?
-    let sockets = Vec.new_linear<std.os.Fd>()
-    defer Vec.drain_with(move sockets) { move fd => std.sys.Net.close(move fd) ?? () }
-    let clients: Vec<Client> = []
-    defer { let k = clients.len(); while k > 0 { k -= 1; clients[k].session.reset() } }
-    let capacity = if config.persistent { config.capacity } else { 1u64 }
-    loop {
-        let i = clients.len()
-        while i > 0 {
-            i -= 1
-            let keep = try { clients[i].step(sockets.view_linear()[i], config, auto)? }
-                catch { std.sys.IoError { .. } | services.Failure { .. } => false }
-            if !keep {
-                clients[i].session.reset()
-                let _old = clients.swap_remove(i) ?? { break }
-                let fd = sockets.swap_remove(i) ?? { break }
-                std.sys.Net.close(move fd)?
-                if !config.persistent { return }
-            }
-        }
-        // Drain the pending burst before sleeping. Bound each pass by the
-        // session limit so existing calls still get a turn under continuous load.
-        let accepted = false
-        for _ in 0..capacity {
-            if !config.persistent && clients.len() >= capacity { break }
-            let .Some(fd) = accept(listener)? else { break }
-            if clients.len() >= capacity {
-                std.sys.Net.send(fd, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") ?? ()
-                std.sys.Net.close(move fd)?
-                break
-            }
-            accepted = true
-            sockets.push_linear(move fd)
-            clients.push(Client { session: s.clone(), vad: vad.clone(), activity: std.sys.Clock.now() })
-        }
-        if !accepted { std.sys.Clock.sleep(std.time.Duration { ns: 1500000 }) }
+    fails { std.sys.IoError, services.Failure } {
+    for _ in 0..8u64 {
+        c.again = false
+        if !c.step(fd, config, auto)? { return false }
+        // New jobs must reach the worker before the session ticks again.
+        if c.closing || c.session.turn.job.is_some() { return true }
+        if !c.again && c.session.wait_ns() != 0 { return true }
     }
+    // An exhausted budget can leave decoded work with no future socket edge.
+    c.again = true
+    true
 }
 
 test "voice events encode partial transcripts and escaped token boundaries" {
@@ -293,3 +302,5 @@ test "voice events encode partial transcripts and escaped token boundaries" {
     let .Frame { frame: next, .. } = http.ws_decode_frame(out.bytes, 4096) else { assert false; return }
     assert std.text.from_utf8_slice(next.payload)? == "{\"type\":\"bot-llm-text\",\"text\":\"\\\"yes\\\"\\n\"}"
 }
+
+priv fn queue_full(mut out: Output) fails { services.Failure } { out.queue(1, "error: tool queue full")? }

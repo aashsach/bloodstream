@@ -1,0 +1,3 @@
+{"sha256": "feb482608620a0da8bccf6bcfd5a858e5eb6817bd3a8e82f693ebfad7f03eea7", "sessions": 1, "seconds": 5.0011, "server_cpu_seconds": 0.035394, "one_core_percent": 0.7077, "rss_bytes": 5373952, "verified_peers": 1}
+{"sha256": "feb482608620a0da8bccf6bcfd5a858e5eb6817bd3a8e82f693ebfad7f03eea7", "sessions": 100, "seconds": 5.0012, "server_cpu_seconds": 0.371448, "one_core_percent": 7.4272, "rss_bytes": 9355264, "verified_peers": 100}
+{"sha256": "feb482608620a0da8bccf6bcfd5a858e5eb6817bd3a8e82f693ebfad7f03eea7", "sessions": 1000, "seconds": 5.0012, "server_cpu_seconds": 1.993274, "one_core_percent": 39.8562, "rss_bytes": 43646976, "verified_peers": 1000}

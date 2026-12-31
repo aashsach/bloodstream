@@ -7,10 +7,10 @@ pub fn Manager.voice(mut m: Manager, input: frames.Audio) -> frames.Audio
     if m.ended { fail services.Failure { reason: "flow ended" } }
     if !audio.valid(input) { fail services.Failure { reason: "invalid flow input audio" } }
     let text = services.STTService.transcribe(input)?
-    let draft = m.clone()
-    let reply = apply_turn(mut draft, text)?
+    let pending = begin(m, text)?
+    let reply = complete(mut pending, m)?
     let output = services.TTSService.speak(reply)?
     if !audio.valid(output) { fail services.Failure { reason: "invalid flow output audio" } }
-    m = draft
+    m.commit(move pending)?
     output
 }

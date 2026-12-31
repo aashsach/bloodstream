@@ -25,6 +25,16 @@ PACKETS = tuple(PCM[i : i + 640] for i in range(0, len(PCM), 640))
 EXPECTED = (bytes(1920), bytes(1920), "turn_done")
 
 
+def streaming_reply():
+    """Reference samples for mock.beep, independently checked on every turn."""
+    levels = [12 - abs((i + 12) % 48 - 24) for i in range(480)]
+    packet = struct.pack("<480h", *(level * 128 for level in levels))
+    return (packet,) * 12 + ("turn_done",)
+
+
+STREAM_EXPECTED = streaming_reply()
+
+
 @asynccontextmanager
 async def server(engine, binary, mode):
     command = (
@@ -61,16 +71,16 @@ async def receive(ws):
     return await asyncio.wait_for(ws.recv(), timeout=5)
 
 
-async def turn(ws):
+async def turn(ws, expected=EXPECTED):
     for packet in PACKETS:
         await ws.send(packet)
     start = time.perf_counter_ns()
     await ws.send("turn_end")
     first = await receive(ws)
     delay = (time.perf_counter_ns() - start) / 1e6
-    frames = first, await receive(ws), await receive(ws)
+    frames = (first, *[await receive(ws) for _ in expected[1:]])
     complete = (time.perf_counter_ns() - start) / 1e6
-    if frames != EXPECTED:
+    if frames != expected:
         raise AssertionError(f"unexpected mock wire sequence {describe(frames)}")
     return delay, complete
 
@@ -125,8 +135,19 @@ async def split_echo(ws, engine):
     return lengths
 
 
-async def differential(engine, binary):
+async def differential(engine, binary, streaming=False):
     traces = {}
+    if streaming:
+        # The streamed server intentionally has different early-turn and
+        # interruption semantics. Only compare shared explicit-turn behavior.
+        async with server(engine, binary, "stream-mock") as (ws, _):
+            for name, clips in (
+                ("single_input", [PCM]),
+                ("packetized", PACKETS),
+                ("long_turn", PACKETS * 25),
+            ):
+                traces[name] = await exchange(ws, name, (*clips, "turn_end"), STREAM_EXPECTED)
+        return traces, []
     async with server(engine, binary, "echo") as (ws, _):
         chunks = PCM[:1280], PCM[1280:]
         traces["echo"] = await exchange(ws, "echo", [PCM], chunks)
@@ -148,25 +169,27 @@ def cpu(proc):
     return usage.user + usage.system
 
 
-async def trial(engine, binary, count, turns):
+async def trial(engine, binary, count, turns, streaming=False):
+    mode = "stream-mock" if streaming else "mock"
+    expected = STREAM_EXPECTED if streaming else EXPECTED
+    cadence = 0.30 if streaming else 0.12
     async with AsyncExitStack() as stack:
         sessions = []
         for _ in range(count):
-            sessions.append(await stack.enter_async_context(server(engine, binary, "mock")))
+            sessions.append(await stack.enter_async_context(server(engine, binary, mode)))
         sockets, servers = zip(*sessions)
-        await asyncio.gather(*(turn(ws) for ws in sockets))
-        # Pipecat and Bloodstream pace their final 40 ms buffer differently.
-        # Let both queues drain, then use the same client cadence for each group.
-        await asyncio.sleep(0.12)
+        await asyncio.gather(*(turn(ws, expected) for ws in sockets))
+        # Let warm-up audio drain, then use the same cadence for all engines.
+        await asyncio.sleep(cadence)
         initial = [cpu(p) for p in servers]
         first_audio_ms = []
         turn_done_ms = []
         for _ in range(turns):
             start = time.perf_counter()
-            results = await asyncio.gather(*(turn(ws) for ws in sockets))
+            results = await asyncio.gather(*(turn(ws, expected) for ws in sockets))
             first_audio_ms.extend(first for first, _ in results)
             turn_done_ms.extend(done for _, done in results)
-            await asyncio.sleep(max(0, 0.12 - (time.perf_counter() - start)))
+            await asyncio.sleep(max(0, cadence - (time.perf_counter() - start)))
         elapsed = sum(cpu(p) - start for p, start in zip(servers, initial))
         rss = sum(p.memory_info().rss for p in servers)
         return {
@@ -209,13 +232,19 @@ async def main():
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--sessions", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument(
+        "--streaming-runtime",
+        action="store_true",
+        help="Match the native stream-mock 240 ms tone and 20 ms pacing",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if min(args.trials, args.turns, *args.sessions) < 1:
         parser.error("all counts must be positive")
     binary = args.binary.resolve(strict=True)
     split = {}
-    actual, split["bloodstream"] = await differential("bloodstream", binary)
+    streaming = args.streaming_runtime
+    actual, split["bloodstream"] = await differential("bloodstream", binary, streaming)
     binaries = {"bloodstream": binary, "pipecat": None}
     if args.flowcat:
         binaries["flowcat"] = args.flowcat.resolve(strict=True)
@@ -225,27 +254,32 @@ async def main():
         for engine, path in binaries.items()
     }
     for engine in engines[1:]:
-        reference, split[engine] = await differential(engine, binaries[engine])
+        reference, split[engine] = await differential(engine, binaries[engine], streaming)
         if actual != reference:
             raise AssertionError(f"Bloodstream and {engine} traces differ")
+    expected = STREAM_EXPECTED if streaming else EXPECTED
     report = {
         "platform": platform.platform(),
+        "mode": "stream-mock" if streaming else "mock",
+        "cadence_ms": 300 if streaming else 120,
+        "pcm_sha256": hashlib.sha256(b"".join(expected[:-1])).hexdigest(),
         "executable_or_script_sha256": digests,
         "python": platform.python_version(),
         "versions": {name: version(name) for name in ("pipecat-ai", "websockets", "psutil")},
-        "split_echo_packet_bytes": split,
         "traces": {k: describe(v) for k, v in actual.items()},
         "samples": [],
     }
     print("Differential passed for", ", ".join(engines), report["traces"], flush=True)
-    print("Split echo packet bytes (identical samples)", split, flush=True)
+    if not streaming:
+        report["split_echo_packet_bytes"] = split
+        print("Split echo packet bytes (identical samples)", split, flush=True)
     if not args.check_only:
         for count in args.sessions:
             for i in range(args.trials):
                 # Rotate first position to distribute startup and background load.
                 offset = i % len(engines)
                 for engine in engines[offset:] + engines[:offset]:
-                    sample = await trial(engine, binaries[engine], count, args.turns)
+                    sample = await trial(engine, binaries[engine], count, args.turns, streaming)
                     report["samples"].append(sample)
                     print(f"{engine} {count} session(s), trial {i + 1} passed", flush=True)
         report["summary"] = list(summarize(report["samples"]))

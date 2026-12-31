@@ -2,6 +2,7 @@ namespace openai
 
 test "Deepgram parses one complete result at EOF and accepts a silent segment" {
     let s = Stream { kind: .Deepgram }
+    defer release_fixture(move s)
     let prefix = "{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\""
     assert accept(mut s, prefix)? == .Pending
     assert (eof(s) ?? .Pending) == .Pending

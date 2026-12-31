@@ -1,0 +1,95 @@
+namespace streaming
+
+/// All speech and chat requests are driven by the owning thread. The request
+/// and tool stages each yield to the transport before starting another stage.
+pub struct ToolJob {
+    ticket: runtime.Ticket
+    invocation: flows.Invocation
+}
+
+priv fn new_booking(id: u64) -> flows.Manager fails { services.Failure } {
+    provide { booking.Handlers } {
+        flows.start(booking.graph(), Map.new<str, str>(), id)?
+    }
+}
+
+pub fn Session.enable_booking(mut s: Session) fails { services.Failure } {
+    if s.turn.active || s.completed != 0 { fail services.Failure { reason: "agent already active" } }
+    if s.flow.is_none() { s.flow = .Some(new_booking(s.life.session)?) }
+}
+
+pub fn Session.ended(s: Session) -> bool {
+    if s.flow is .Some(m) { return m.finished() }
+    false
+}
+
+priv fn complete(mut life: runtime.Agent, mut task: Option<runtime.Ticket>) fails { services.Failure } {
+    let .Some(ticket) = task else { fail services.Failure { reason: "missing task" } }
+    if !life.complete(ticket) { fail services.Failure { reason: "stale task" } }
+    task = .None
+}
+
+priv fn request_model(mut s: Session, request: flows.Request) needs { openai.Curl } fails { services.Failure } {
+    s.turn.model_task = .Some(s.life.schedule(.Model)?)
+    if !s.scripted { s.chat.flow(s.config, request)? }
+}
+
+priv fn accept_reply(mut s: Session, reply: flows.Reply)
+    needs { std.sys.Clock, flows.Handlers } fails { services.Failure } {
+    complete(mut s.life, mut s.turn.model_task)?
+    let .Some(m) = s.flow else { fail services.Failure { reason: "flow missing" } }
+    let .Some(p) = std.mem.replace(mut s.turn.pending, .None) else {
+        fail services.Failure { reason: "no pending flow" }
+    }
+    match reply {
+        .Invoke(call) => {
+            let invocation = p.dispatch(m, call)?
+            s.turn.job = .Some(ToolJob { ticket: s.life.schedule(.Tool)?, invocation })
+            s.turn.awaiting_tool = true
+            s.turn.tool_calls += 1
+        },
+        .Text(text) => {
+            if text.len() > 16384 { fail services.Failure { reason: "reply too long" } }
+            let _ = p.resume(m, reply)?
+            s.turn.token_ms = s.turn.elapsed()
+            s.turn.answer = text.clone()
+            s.turn.generated = true
+        },
+    }
+    s.turn.pending = .Some(p)
+}
+
+// The WebSocket dispatcher takes pending jobs for its bounded workers.
+// The local driver has only in-memory booking handlers and can run one
+// between microphone polls.
+priv fn advance_flow(mut s: Session) needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+    provide { booking.Handlers, booking.Script } {
+        if s.turn.awaiting_tool {
+            let .Some(job) = std.mem.replace(mut s.turn.job, .None) else { return }
+            let _ = s.deliver(execute(move job))?
+            return
+        }
+        if s.turn.model_task.is_none() || s.scripted {
+            let .Some(m) = s.flow else { fail services.Failure { reason: "flow missing" } }
+            let .Some(p) = s.turn.pending else { fail services.Failure { reason: "no pending flow" } }
+            let request = p.request(m)?
+            request_model(mut s, request)?
+            if s.scripted { accept_reply(mut s, flows.Model.complete(request)?)? }
+            return
+        }
+        match s.chat.poll()? {
+            .Pending => (),
+            .Reply(reply) => accept_reply(mut s, reply)?,
+            _ => fail services.Failure { reason: "unexpected flow response" },
+        }
+    }
+}
+
+priv fn commit_flow(mut s: Session) fails { services.Failure } {
+    let .Some(p) = std.mem.replace(mut s.turn.pending, .None) else {
+        fail services.Failure { reason: "no completed flow" }
+    }
+    let .Some(m) = std.mem.replace(mut s.flow, .None) else { fail services.Failure { reason: "flow missing" } }
+    defer { s.flow = .Some(m) }
+    m.commit(move p)?
+}

@@ -9,20 +9,21 @@ Run the [booking example](../app/booking/booking.blood) offline. Each command st
 ```sh
 ./bloodstream flow-demo morning yes
 ./bloodstream flow-demo afternoon no
-./bloodstream flow-demo early afternoon maybe yes
+./bloodstream flow-demo morning "actually afternoon" yes
 ```
 
 ```mermaid
 stateDiagram-v2
     [*] --> choose
     choose --> confirm: choose_slot
+    confirm --> confirm: revised slot
     confirm --> booked: confirm_booking(true)
     confirm --> cancelled: confirm_booking(false)
     booked --> [*]
     cancelled --> [*]
 ```
 
-The example records a selection in memory. No calendar or external booking service is involved.
+The example only records a selection in memory. Try the correction in the third command. You should get a new question about the afternoon before the demo can book it. The booking handler checks the caller’s latest words against the requested action. It accepts a small set of explicit answers such as “yes”, “yes please”, “no” and “cancel”. A “yes” requires the previous committed reply to name the selected slot. This English-language demo does not authorize external calendar writes.
 
 With `OPENAI_API_KEY` exported, try the same graph with the Chat Completions adapter. These commands send data to the configured providers and can incur charges.
 
@@ -31,7 +32,31 @@ With `OPENAI_API_KEY` exported, try the same graph with the Chat Completions ada
 ./bloodstream local-flow
 ```
 
-The second command records up to six three-second turns on macOS. Wait for each recording prompt. It uses the [configured recognizer and synthesizer](providers.md) and plays the reply before recording again. It runs a separate, half-duplex conversation. The streaming and Realtime modes continue to use their existing pipelines.
+The first command uses only the chat service. The second records up to six three-second turns on macOS. Wait for each recording prompt. It uses the [configured recognizer and synthesizer](providers.md) and plays the reply before recording again.
+
+## Streaming conversations
+
+Use `--booking` to make the booking flow the default for a streaming process. The first two commands are offline demos. The last two use live providers and can incur charges.
+
+```sh
+./bloodstream stream-mock --serve --booking
+./bloodstream local-mock --booking
+./bloodstream stream-openai --serve --booking --vad
+./bloodstream local-openai --booking
+```
+
+For a server hosting both ordinary chat and booking sessions, start `./bloodstream stream-mock --serve` without the flag. Select a route when connecting. Each connection owns its own history, slot selection and pending work.
+
+| WebSocket path | Default behavior without `--booking` |
+| --- | --- |
+| `/` | Ordinary chat with audio and control frames |
+| `/events` | Ordinary chat plus transcript, assistant and timing events |
+| `/booking` | Booking with audio and control frames |
+| `/booking/events` | Booking plus text and timing events |
+
+Follow the [WebSocket protocol](websocket.md) for framing, authentication and `--vad`. In manual mode submit audio followed by `turn_end`, wait for `turn_done`, then repeat on the same connection. Event paths expose transcript text. In mock booking sessions the recognizer simulates “morning” and then “yes” across two separate voice turns, and the synthesizer returns tones. Use `flow-demo` to test different text.
+
+The live booking path polls recognition, a nonblocking Chat Completions request and streaming PCM synthesis. OpenAI streaming transcription uses server-sent events. Each model step waits for one complete text or tool reply before acting, so it cannot start synthesis from the first token. The runtime commits the draft after playback drains. For a WebSocket this is server-side pacing and output delivery, without a client speaker acknowledgement. Interrupting a pending reply discards its draft. Clients must clear queued audio on `interrupted`. The separate [Realtime speech-to-speech path](realtime.md) does not accept `--booking`.
 
 ## Use the Blood API
 
@@ -68,7 +93,18 @@ Create one manager per conversation and process turns sequentially. Pass an opti
 | `terminal: true` | Generate a final text reply, run post-actions and end. Terminal nodes cannot expose tools. |
 | `close()?` | End early and run post-actions once. Repeated closes are safe. |
 
-A turn permits eight calls by default. Set `max_calls` from 1 to 64. Unknown tools, malformed arguments, repeated call IDs within a turn, failed actions and model errors discard the pending turn. A voice turn also discards pending changes if synthesis fails. The manager cannot undo external writes or playback. Make handlers idempotent before retrying requests. History grows until reset or session disposal, so plan context resets for long conversations.
+A turn permits eight calls by default. Set `max_calls` from 1 to 64. Unknown tools, malformed arguments, repeated call IDs within a turn, failed actions and model errors discard the pending turn. A voice turn also discards pending changes if synthesis fails. The manager cannot undo external writes or playback. Make handlers idempotent before retrying requests. Set `Graph.max_history` to limit the message count to 2–4,096 entries. The default is 132. Older turns leave history as a unit so a tool result stays with its call. If the active turn alone exceeds the budget, the turn fails. Set a separate limit on individual payload sizes and model tokens where needed.
+
+## Drive a turn asynchronously
+
+The [pending turn API](../core/flows/pending.blood) keeps the graph and committed history on the manager. Use distinct numeric session IDs as the third argument to `flows.start` when sharing a dispatcher across sessions. Keep one pending turn per session.
+
+1. Call `flows.begin(manager, text)?` to create a draft. Use `pending.request(manager)?` to build the next model request.
+2. For an immediate handler, call `pending.resume(manager, reply)?`. A result of `.None` means another model request is needed. A result of `.Some(text)` is ready to speak.
+3. For a deferred tool, use `pending.dispatch(manager, call)?` instead of resuming the invocation. Send the returned node, validated call and state to a worker. Complete it with `pending.resolve_tool(manager, call_id, move result)?` before requesting another model step. One call can be outstanding. Dispatch supplies the current transcript and last committed reply in `Call.user_text` and `Call.previous_reply`, overriding any model-supplied values.
+4. Call `manager.commit(move pending)?` once the response has drained. On interruption or error, cancel outstanding work and drop the pending turn. Group completions by session and turn generation so a late result cannot reach a later turn that reuses a call ID.
+
+The manager rejects stale revisions and mismatched session IDs. A dropped turn leaves committed state intact. Lifecycle actions and immediate handlers run inline, so keep them short. Use deferred tools for network work. The synchronous methods use the same transitions and return only after their model calls complete.
 
 ## Verify changes
 

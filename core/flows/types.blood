@@ -1,7 +1,17 @@
 namespace flows
 
 pub struct Tool { name: str, description: str, parameters: str = "{\"type\":\"object\",\"properties\":{}}" }
-pub struct Call { id: str, name: str, arguments: str }
+
+/// Dispatch stamps the transcript and previous committed reply. Neither
+/// belongs to the provider's tool arguments or the stored tool record.
+@derive(Eq, Show)
+pub struct Call {
+    id: str
+    name: str
+    arguments: str
+    user_text: str = ""
+    previous_reply: str = ""
+}
 pub struct Entry {
     role: str
     content: str
@@ -9,6 +19,7 @@ pub struct Entry {
     call_id: str = ""
 }
 pub struct Request { prompt: str, history: Vec<Entry>, tools: Vec<Tool> }
+@derive(Eq, Show)
 pub enum Reply { Text(str), Invoke(Call) }
 
 pub service Model {
@@ -29,7 +40,12 @@ pub struct Node {
     terminal: bool = false
 }
 
-pub struct Graph { initial: str, nodes: Vec<Node>, max_calls: u64 = 8 }
+pub struct Graph {
+    initial: str
+    nodes: Vec<Node>
+    max_calls: u64 = 8
+    max_history: u64 = 132
+}
 
 pub struct Result {
     content: str
@@ -48,4 +64,27 @@ pub struct Manager {
     priv state: Map<str, str>
     priv history: Vec<Entry> = []
     priv ended: bool = false
+    priv revision: u64 = 0
+    priv session_id: u64 = 0
+}
+
+/// A validated, single-use tool request ready for a local handler or worker.
+pub struct Invocation { node: str, call: Call, state: Map<str, str> }
+
+/// A turn owns only its changes. The manager keeps the graph, committed state
+/// and history intact until commit. Dropping this value abandons the turn.
+pub struct Pending {
+    priv revision: u64
+    priv session_id: u64
+    priv current: str
+    priv state: Map<str, str>
+    priv user_text: str
+    priv entries: Vec<Entry> = []
+    priv entered: bool = false
+    priv reset: bool = false
+    priv seen: Set<str>
+    priv waiting: Option<Call> = .None
+    priv ready: bool = false
+    priv ended: bool = false
+    priv failed: bool = false
 }

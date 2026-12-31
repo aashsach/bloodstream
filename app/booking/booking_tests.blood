@@ -82,3 +82,54 @@ test "voice turns commit after synthesis and preserve the selection on synthesis
         assert m.node() == "cancelled" && m.finished()
     }
 }
+
+test "slot corrections request a fresh confirmation before booking" {
+    provide { Handlers, Script } {
+        let m = flows.start(graph())?
+        assert m.turn("morning")? == "Confirm the morning appointment?"
+        assert m.turn("actually afternoon")? == "Confirm the afternoon appointment?"
+        assert m.node() == "confirm" && m.value("slot") == .Some("afternoon")
+        assert m.turn("Yes, actually morning!")? == "Confirm the morning appointment?"
+        assert m.turn("Yes, please.")? == "Morning appointment booked."
+    }
+}
+
+test "a model cannot manufacture consent or confirm a revised offer immediately" {
+    provide { Handlers, Script } {
+        let m = flows.start(graph())?
+        let _ = m.turn("morning")?
+        let false_yes = flows.Call {
+            id: "lie", name: "confirm_booking", arguments: r#"{"confirmed":true}"#, user_text: "yes"
+        }
+        let denial = flows.begin(m, "no, cancel")?
+        let failed = try {
+            let _ = denial.resume(m, .Invoke(false_yes.clone()))?
+            false
+        } catch { services.Failure { .. } => true }
+        assert failed && !m.finished()
+        let change = flows.begin(m, "actually afternoon")?
+        assert change.resume(m, .Invoke(false_yes.clone()))?.is_none()
+        assert change.request(m)?.tools.is_empty()
+        let premature = try {
+            let _ = change.resume(m, .Invoke(false_yes.clone()))?
+            false
+        } catch { services.Failure { .. } => true }
+        assert premature
+        assert m.value("slot") == .Some("morning")
+        assert m.turn("no")? == "Booking cancelled."
+    }
+}
+
+test "confirmation requires a matching readback from the previous committed reply" {
+    provide { Handlers, Script } {
+        let m = flows.start(graph())?
+        let p = flows.begin(m, "morning")?
+        let pick = flows.Call { id: "p", name: "choose_slot", arguments: r#"{"slot":"morning"}"# }
+        assert p.resume(m, .Invoke(pick))?.is_none()
+        assert p.resume(m, .Text("Confirm afternoon?"))?.is_some()
+        m.commit(move p)?
+        assert m.turn("yes")? == "Confirm the morning appointment?"
+        assert !m.finished()
+        assert m.turn("yes")? == "Morning appointment booked."
+    }
+}

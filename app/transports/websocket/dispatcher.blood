@@ -1,0 +1,167 @@
+namespace websocket
+
+priv fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn release_client(move c: Client) needs { openai.Curl } {
+    let Client { session, .. } = move c
+    streaming.Session.release(move session)
+}
+
+pub fn serve_stream(config: Config, options: streaming.Options, vad: audio.Vad, auto: bool)
+    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, CurlEvents }
+    fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move waker)
+    let jobs = std.sync.Channel.new<streaming.ToolJob>(64)
+    let results = std.sync.Channel.new<streaming.ToolEvent>(64)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move results)
+    scope {
+        let worker = fork {
+            provide { booking.Handlers } { streaming.worker(jobs, results, waker) }
+        }
+        defer std.tasks.Task.cancel(move worker)
+        defer std.sync.Channel.close(jobs)
+        defer std.sync.Channel.close(results)
+        dispatch(config, options, vad, auto, jobs, results, mut poll)?
+    }
+}
+
+priv fn incoming_session(options: streaming.Options, id: u64) -> streaming.Session
+    needs { std.sys.Clock, openai.Curl } fails { services.Failure } {
+    let s = streaming.open(options, id)?
+    errdefer streaming.Session.release(move s)
+    s.life.arm("socket", std.sys.Clock.now(), 5000000000)?
+    s
+}
+
+priv fn dispatch(config: Config, options: streaming.Options, vad: audio.Vad, auto: bool,
+    jobs: std.sync.Channel<streaming.ToolJob>, results: std.sync.Channel<streaming.ToolEvent>, mut poll: std.sys.Poller)
+    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Poll, CurlEvents }
+    fails { std.sys.IoError } {
+    let host = if config.external { 0u32 } else { 0x7f000001u32 }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: host }, port: config.port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close(move listener)?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let address = if config.external { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.write_out("Listening on ws://${address}:${std.sys.Net.local_port(listener)?}\n")?
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move sockets) { move fd => std.sys.Net.close(move fd) ?? () }
+    let clients = Vec.new_linear<Client>()
+    defer Vec.drain_with(move clients) { move client => release_client(move client) }
+    let serial = 0u64
+    let capacity = if config.persistent { config.capacity } else { 1u64 }
+    let rejecting = 0u64
+    let paused = false
+    let index = Index {}
+    let providers = Providers {}
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
+    let ready = Vec.with_capacity<u64>(capacity)
+    let reads = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, reads)?
+    defer CurlEvents.owner(0)
+    while !std.tasks.scope_cancelled() {
+        let _ = std.sys.Poll.wait_timers(mut poll, mut index.timers, mut events, .None)?
+        let listening = false
+        ready.clear()
+        // Route the whole batch before removing a client or reusing its slot.
+        for event in events {
+            let token = event.token
+            if token.raw == 0 { listening = true; continue }
+            if token == std.sys.WAKE_TOKEN {
+                // Wake signals coalesce. Every client has at most one outstanding job.
+                while results.try_recv() is .Ok(result) {
+                    let .Some(i) = index.slots.lookup(result.ticket.session) else { continue }
+                    if clients[i].session.life.current(result.ticket.generation) {
+                        clients[i].result = .Some(result)
+                        enqueue(mut clients[i], mut ready)
+                    } else { let _ = clients[i].session.life.complete(result.ticket) }
+                }
+                continue
+            }
+            if token.timer_slot() is .Some(slot) {
+                if index.timers.take_fired(slot) && slot < clients.len_linear() {
+                    enqueue(mut clients[slot], mut ready)
+                }
+                continue
+            }
+            let id = if token.raw >= PROVIDER { provider_signal(providers, event) } else { token.raw }
+            if index.slots.lookup(id) is .Some(slot) { enqueue(mut clients[slot], mut ready) }
+        }
+        if !options.scripted { sync_providers(mut providers, mut poll)? }
+        for id in ready {
+            let .Some(i) = index.slots.lookup(id) else { continue }
+            clients[i].queued = false
+            if !options.scripted { CurlEvents.owner(id) }
+            let keep = try { pump(mut clients[i], sockets.view_linear()[i], config, auto)? }
+                catch { std.sys.IoError { .. } | services.Failure { .. } => false }
+            if keep && clients[i].session.turn.job.is_some() {
+                if std.mem.replace(mut clients[i].session.turn.job, .None) is .Some(job) {
+                    if jobs.try_send(move job) is .Err(_) {
+                        clients[i].session.reset()
+                        queue_full(mut clients[i].out) ?? { keep = false }
+                    }
+                }
+            }
+            if keep {
+                let due = schedule_client(mut clients[i], sockets.view_linear()[i], mut poll)?
+                index.timers.set(i, .Some(due))
+            } else {
+                std.sys.Poll.deregister_fd(mut poll, sockets.view_linear()[i].borrow())?
+                if clients[i].reject { rejecting -= 1 }
+                let old = clients.swap_remove(i) ?? { fail std.sys.io(.Invalid, "missing client") }
+                release_client(move old)
+                let fd = sockets.swap_remove(i) ?? { fail std.sys.io(.Invalid, "missing socket") }
+                std.sys.Net.close(move fd)?
+                let last = clients.len_linear()
+                let moved = if i < last { clients[i].session.life.session } else { id }
+                remove_slot(mut index, id, moved, last)
+                if paused {
+                    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, reads)?
+                    paused = false
+                }
+            }
+            if !options.scripted { sync_providers(mut providers, mut poll)? }
+            if !keep && !config.persistent { return }
+        }
+        if !listening { continue }
+        for _ in 0..capacity {
+            let .Some(fd) = accept(listener)? else { break }
+            // A response before the peer sends its upgrade request can race
+            // the handshake. Keep only a bounded set of pending rejections.
+            let reject = clients.len_linear() - rejecting >= capacity
+            sockets.push_linear(move fd)
+            serial += 1
+            let session = try { incoming_session(options, serial)? } catch {
+                services.Failure { .. } => {
+                    let rejected = sockets.pop_linear() ?? { break }
+                    std.sys.Net.close(move rejected)?
+                    continue
+                },
+            }
+            let slot = clients.len_linear()
+            clients.push_linear(Client { session, vad: vad.clone(), reject })
+            if reject { rejecting += 1 }
+            index.slots.insert(serial, slot)
+            index.timers.set(slot, .Some(clients[slot].session.life.next_deadline()))
+            std.sys.Poll.register_fd(mut poll, sockets.view_linear()[slot].borrow(), std.sys.Token { raw: serial }, reads)?
+            if !config.persistent {
+                std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+                break
+            }
+            if rejecting >= 8 && clients.len_linear() - rejecting >= capacity {
+                std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+                paused = true
+                break
+            }
+        }
+    }
+}

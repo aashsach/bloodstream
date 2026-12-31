@@ -21,6 +21,7 @@ pub fn Pipeline.process(mut p: Pipeline, frame: frames.Frame, direction: frames.
         return .Error("start required")
     }
     if frame is .Cancel | .End { p.state = .Closed }
+    if frame is .Start | .Cancel | .Interrupt | .End { return frame.clone() }
     let previous = p.history.len()
     let current = frame.clone()
     for i in 0..p.stages.len() {
@@ -29,6 +30,11 @@ pub fn Pipeline.process(mut p: Pipeline, frame: frames.Frame, direction: frames.
             p.stages[index].apply(current, direction, mut p.history)?
         } catch {
             services.Failure { reason } => frames.Frame.Error(reason),
+        }
+        if current is .Cancel | .End | .Interrupt | .Start {
+            if current is .Cancel | .End { p.state = .Closed }
+            if current is .Cancel | .Interrupt { p.history = p.history.slice(0, previous) }
+            break
         }
         if current is .Error(_) {
             p.history = p.history.slice(0, previous)

@@ -1,0 +1,130 @@
+namespace flows
+
+priv fn draft(m: Manager, text: str) -> Pending fails { services.Failure } {
+    if m.ended { fail services.Failure { reason: "flow ended" } }
+    Pending {
+        revision: m.revision, session_id: m.session_id, current: m.current.clone(),
+        state: m.state.clone(), user_text: text.clone(), seen: Set.new<str>()
+    }
+}
+
+pub fn begin(m: Manager, text: str) -> Pending fails { services.Failure } {
+    if text.trim().is_empty() { fail services.Failure { reason: "empty user message" } }
+    let p = draft(m, text)?
+    p.entries.push(Entry { role: "user", content: text.clone() })
+    p
+}
+
+priv fn active(p: Pending, m: Manager) fails { services.Failure } {
+    if p.revision != m.revision || p.session_id != m.session_id || m.ended {
+        fail services.Failure { reason: "stale flow turn" }
+    }
+    if p.failed || p.ready { fail services.Failure { reason: "inactive flow turn" } }
+}
+
+priv fn available(p: Pending, m: Manager) -> Node fails { services.Failure } {
+    active(p, m)?
+    if p.waiting.is_some() { fail services.Failure { reason: "flow tool pending" } }
+    let node = resolve(m.graph, p.current)?
+    if p.entered && node.wait_for_user { node.tools = [] }
+    node
+}
+
+// Drop entire old turns, never split an assistant tool call from its result.
+// The active turn must fit by itself, including its final assistant reply.
+priv fn history_start(p: Pending, m: Manager) -> u64 fails { services.Failure } {
+    let used = p.entries.len()
+    if used > m.graph.max_history { fail services.Failure { reason: "flow turn exceeds history budget" } }
+    if p.reset { return m.history.len() }
+    if m.history.len() + used <= m.graph.max_history { return 0 }
+    let start = m.history.len() + used - m.graph.max_history
+    while start < m.history.len() && m.history[start].role != "user" { start += 1 }
+    start
+}
+
+pub fn Pending.request(p: Pending, m: Manager) -> Request fails { services.Failure } {
+    let node = available(p, m)?
+    let start = history_start(p, m)?
+    let history = m.history.slice(start, m.history.len())
+    for entry in p.entries { history.push(entry.clone()) }
+    Request { prompt: node.prompt, tools: node.tools, history }
+}
+
+/// Validate before handing a call to a worker. Only one tool can be outstanding.
+pub fn Pending.dispatch(mut p: Pending, m: Manager, call: Call) -> Invocation fails { services.Failure } {
+    let node = available(p, m)?
+    if p.seen.len() >= m.graph.max_calls { fail services.Failure { reason: "flow tool limit reached" } }
+    if call.id.trim().is_empty() || !is_object(call.arguments) {
+        fail services.Failure { reason: "invalid tool call" }
+    }
+    for tool in node.tools {
+        if tool.name == call.name {
+            if !p.seen.insert(call.id.clone()) { fail services.Failure { reason: "duplicate tool call" } }
+            let trusted = Call { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
+            p.waiting = .Some(trusted.clone())
+            trusted.user_text = p.user_text.clone()
+            if !p.reset && !m.history.is_empty() {
+                let last = m.history[m.history.len() - 1]
+                if last.role == "assistant" { trusted.previous_reply = last.content.clone() }
+            }
+            return Invocation { node: p.current.clone(), call: trusted, state: p.state.clone() }
+        }
+    }
+    fail services.Failure { reason: "tool unavailable in current node" }
+}
+
+pub fn Pending.resolve_tool(mut p: Pending, m: Manager, call_id: str, move result: Result)
+    needs { Handlers } fails { services.Failure } {
+    active(p, m)?
+    let .Some(call) = p.waiting else { fail services.Failure { reason: "no pending flow tool" } }
+    if call.id != call_id { fail services.Failure { reason: "unexpected tool result" } }
+    p.failed = true
+    p.state = result.state
+    p.entries.push(Entry { role: "assistant", content: "", call: .Some(call.clone()) })
+    p.entries.push(Entry { role: "tool", content: result.content, call_id: call_id.clone() })
+    p.waiting = .None
+    if result.next is .Some(name) { enter(mut p, m, name)? }
+    let _ = history_start(p, m)?
+    p.failed = false
+}
+
+/// Resolve a model response. Use dispatch/resolve_tool instead for a deferred tool.
+pub fn Pending.resume(mut p: Pending, m: Manager, reply: Reply) -> Option<str>
+    needs { Handlers } fails { services.Failure } {
+    match reply {
+        .Invoke(call) => {
+            let job = p.dispatch(m, call)?
+            let result = Handlers.invoke(job.node, job.call, job.state)?
+            p.resolve_tool(m, job.call.id, move result)?
+            .None
+        },
+        .Text(text) => {
+            let node = available(p, m)?
+            if text.trim().is_empty() { fail services.Failure { reason: "empty flow reply" } }
+            p.failed = true
+            p.entries.push(Entry { role: "assistant", content: text.clone() })
+            let _ = history_start(p, m)?
+            if node.terminal {
+                actions(mut p.state, p.current, node.post)?
+                p.ended = true
+            }
+            p.failed = false
+            p.ready = true
+            .Some(text.clone())
+        },
+    }
+}
+
+/// Commit once, after the transport has accepted the completed response.
+pub fn Manager.commit(mut m: Manager, move p: Pending) fails { services.Failure } {
+    if !p.ready || p.failed || m.ended || m.revision != p.revision || m.session_id != p.session_id {
+        fail services.Failure { reason: "incomplete or stale flow turn" }
+    }
+    let start = history_start(p, m)?
+    if start > 0 { m.history = m.history.slice(start, m.history.len()) }
+    for entry in move p.entries { m.history.push(move entry) }
+    m.current = p.current
+    m.state = p.state
+    m.ended = p.ended
+    m.revision += 1
+}

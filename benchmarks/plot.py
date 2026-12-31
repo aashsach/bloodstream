@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 def render(report):
+    workload = "streaming runtime" if report.get("mode") == "stream-mock" else "mock pipeline"
     rows = report["samples"]
     ceiling = max(x for row in rows for x in row["ttfa_ms"])
     step = 10 ** math.floor(math.log10(ceiling / 5))
@@ -17,7 +18,7 @@ def render(report):
     yield "<title>Local mock turns, from turn_end to the first audio chunk</title>"
     yield '<rect width="100%" height="100%" rx="14" fill="#0b090c"/>'
     yield '<g font-family="Arial, sans-serif" font-size="19" fill="#fff6ec">'
-    yield '<text x="36" y="42" font-size="26" font-weight="bold">Time to first audio · mock pipeline</text>'
+    yield f'<text x="36" y="42" font-size="26" font-weight="bold">Time to first audio · {workload}</text>'
     yield '<text x="1062" y="42" text-anchor="end" fill="#ccc4c6">Each mark is a turn · rows show trials</text>'
     for i in range(6):
         x = 270 + i * 154

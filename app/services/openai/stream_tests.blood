@@ -1,7 +1,14 @@
 namespace openai
 
+// Parser fixtures never own a native request.
+priv fn release_fixture(move s: Stream) {
+    let Stream { id, .. } = move s
+    assert id == 0
+}
+
 test "split transcription UTF-8 fragments, keep authoritative final text" {
     let s = Stream { kind: .Transcription }
+    defer release_fixture(move s)
     let event = "event: transcript.text.delta\r\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"hé\"}\r\n\r\n"
     let bytes = std.bytes.of_str(event)
     for i in 0..bytes.len() {
@@ -14,11 +21,13 @@ test "split transcription UTF-8 fragments, keep authoritative final text" {
 
 test "a silent transcription segment ends normally" {
     let s = Stream { kind: .Transcription }
+    defer release_fixture(move s)
     assert accept(mut s, "data: {\"type\":\"transcript.text.done\",\"text\":\"\"}\n\n")? == .Done("")
 }
 
 test "coalesced streaming chat events preserve order and whitespace" {
     let s = Stream {}
+    defer release_fixture(move s)
     let data = ": ping\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\ndata: {\"choices\":[]}\n\ndata: [DONE]\n\n"
     assert accept(mut s, data)? == .Delta("Hello")
     assert next_event(mut s)? == .Delta(" world")
@@ -27,6 +36,7 @@ test "coalesced streaming chat events preserve order and whitespace" {
 
 test "streamed speech carries an odd byte and rejects empty or truncated audio" {
     let s = Stream { kind: .Speech }
+    defer release_fixture(move s)
     assert (eof(s) ?? .Pending) == .Pending
     assert accept(mut s, [42])? == .Pending
     assert accept(mut s, [0, 11])? == .Audio([42, 0])
@@ -37,6 +47,7 @@ test "streamed speech carries an odd byte and rejects empty or truncated audio" 
 
 test "stream errors are sanitized and partial chat output cannot complete" {
     let s = Stream {}
+    defer release_fixture(move s)
     let malformed = try {
         let _ = accept(mut s, "data: {oops}\n\n")?
         ""
@@ -62,8 +73,8 @@ test "cancel and replace streaming requests before network dispatch" {
         let c = Config { base: "http://127.0.0.1:1", key: "dummy", stt: "gpt-transcribe" }
         let a = Stream.new()
         let b = Stream.new()
-        defer a.cancel()
-        defer b.cancel()
+        defer Stream.release(move a)
+        defer Stream.release(move b)
         a.transcribe(c, frames.Audio { pcm: [0, 0] })?
         a.chat(c, [services.Message { role: "user", content: "test" }])?
         b.speak(c, "hello")?
@@ -78,12 +89,61 @@ test "cancel and replace streaming requests before network dispatch" {
 test "streaming transcription requires a stream-capable model" {
     provide { Curl } {
         let s = Stream.new()
-        defer s.cancel()
+        defer Stream.release(move s)
         let c = Config { key: "dummy", stt: "whisper-1" }
         let rejected = try {
             s.transcribe(c, frames.Audio { pcm: [0, 0] })?
             false
         } catch { services.Failure { .. } => true }
         assert rejected && s.id == 0
+    }
+}
+
+test "chat rejects explicit incomplete finish reasons even when DONE follows" {
+    for reason in ["length", "content_filter", "tool_calls", "other"] {
+        let s = Stream.new()
+        defer release_fixture(move s)
+        assert accept(mut s, "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"},\"finish_reason\":null}]}\n\n")? == .Delta("Partial")
+        let tail = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"$reason\"}]}\n\ndata: [DONE]\n\n"
+        let error = try {
+            let _ = accept(mut s, tail)?
+            ""
+        } catch { services.Failure { reason: failure } => failure }
+        assert error == "incomplete chat completion"
+    }
+    let s = Stream.new()
+    defer release_fixture(move s)
+    assert accept(mut s, "data: {\"choices\":[{\"delta\":{\"content\":\"Ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")? == .Delta("Ok")
+    assert next_event(mut s)? == .Done("Ok")
+}
+
+test "buffered chat rejects length limited text" {
+    let input = r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"partial"}}]}"#
+    assert (response(input, true) ?? "") == ""
+}
+
+test "nonblocking flow only emits validated replies after HTTP completion" {
+    let s = Stream { kind: .Flow }
+    defer release_fixture(move s)
+    let data = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"find","arguments":"{}"}}]}}]}"#
+    let bytes = std.bytes.of_str(data)
+    assert accept(mut s, bytes[0..21])? == .Pending
+    assert (eof(s) ?? .Pending) == .Pending
+    assert accept(mut s, bytes[21..bytes.len()])? == .Pending
+    assert eof(s)? == .Reply(.Invoke(flows.Call { id: "c1", name: "find", arguments: "{}" }))
+}
+
+test "cancel a nonblocking flow and replace it without sharing native handles" {
+    provide { Curl } {
+        let c = Config { base: "http://127.0.0.1:1", key: "dummy" }
+        let s = Stream.new()
+        defer Stream.release(move s)
+        let request = flows.Request { prompt: "Talk", history: [], tools: [] }
+        s.flow(c, request)?
+        let first = s.id
+        s.flow(c, request)?
+        assert s.id != first && s.id != 0
+        s.cancel()
+        assert s.poll()? == .Pending
     }
 }

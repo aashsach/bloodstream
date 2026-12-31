@@ -8,7 +8,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from websockets.exceptions import InvalidHandshake
+from websockets.exceptions import ConnectionClosedOK, InvalidHandshake, InvalidStatus
 from websockets.sync.client import connect
 
 BIN = Path(__file__).resolve().parents[1] / "bloodstream"
@@ -43,12 +43,16 @@ def client(token=TOKEN):
     )
 
 
-def rejected(token):
+def rejected(token, status=None):
     try:
         with client(token):
             raise AssertionError("Unexpected upgrade")
+    except InvalidStatus as exc:
+        if status is not None:
+            assert exc.response.status_code == status, exc.response
     except (InvalidHandshake, ConnectionResetError):
-        pass
+        if status is not None:
+            raise
 
 
 def turn(ws):
@@ -79,7 +83,7 @@ with subprocess.Popen(
         with client() as a:
             with socket.create_connection(("127.0.0.1", port)) as slow:
                 slow.sendall(b"GET /")
-                rejected(TOKEN)
+                rejected(TOKEN, 503)
                 turn(a)
             with client() as b:
                 a.send("interrupt")
@@ -90,6 +94,22 @@ with subprocess.Popen(
         assert [x["turn"] for x in logs] == [1, 1, 2], logs
         assert all(x["pcm_bytes"] == 11520 for x in logs)
         assert TOKEN not in str(logs)
+        with client() as draining:
+            for _ in range(10):
+                draining.send(b"\x00\x10" * 320)
+            draining.send("turn_end")
+            draining.send("end")
+            # The final reply drains in full, even when the control frames
+            # arrive together and the input spans multiple dispatch budgets.
+            for _ in range(12):
+                assert len(draining.recv(timeout=2)) == 960
+            assert draining.recv(timeout=2) == "turn_done"
+            try:
+                draining.recv(timeout=2)
+            except ConnectionClosedOK:
+                pass
+            else:
+                raise AssertionError("Expected graceful close after drain")
         print("Session isolation, limits, auth, health and JSON logs passed")
     finally:
         proc.terminate()

@@ -1,8 +1,92 @@
 # Loopback benchmarks
 
-[Bloodstream](../README.md) · [Raw samples](../benchmarks/phase8.json) · [Harness](../benchmarks/compare.py) · [Rust adapter](../benchmarks/flowcat/src/main.rs) · [Python adapter](../benchmarks/pipecat_reference.py)
+[Bloodstream](../README.md) · [Streaming samples](../benchmarks/event-streaming.json) · [Buffered samples](../benchmarks/event-buffered.json) · [Harness](../benchmarks/compare.py) · [Rust adapter](../benchmarks/flowcat/src/main.rs) · [Python adapter](../benchmarks/pipecat_reference.py)
+
+## v0.4 three-engine results
+
+The v0.4 release build, Flowcat and Pipecat completed **900 timed turns** across two workloads. Every timed response matched its expected audio samples, chunk sizes and completion marker. These local WebSocket tests use scripted recognition, chat and synthesis. They exclude provider inference, network travel outside the host, microphone input and physical playback.
+
+Each session ran in its own server process. RSS sums the resident memory of those processes at the end of each trial. See the [single-process load results](load.md) for sessions sharing a dispatcher.
+
+### Streaming runtime
+
+Bloodstream and Flowcat differed by 0.005 ms in median first audio with four sessions. This gap is within the variation expected from scheduling on a shared machine. Bloodstream used the least CPU per turn in both streaming groups. All three engines delivered identical audio.
+
+| Sessions | Engine | Turns | First audio median / p95 (ms) | Completion median / p95 (ms) | CPU ms / turn | RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Bloodstream | 30 | 0.285 / 0.354 | 241.407 / 241.585 | 1.142 | 5.36 |
+| 1 | Flowcat | 30 | 0.309 / 0.351 | 242.267 / 242.902 | 1.464 | 5.42 |
+| 1 | Pipecat | 30 | 1.218 / 1.625 | 242.419 / 242.871 | 6.495 | 75.11 |
+| 4 | Bloodstream | 120 | 0.372 / 0.676 | 241.381 / 241.631 | 0.874 | 21.56 |
+| 4 | Flowcat | 120 | 0.367 / 0.650 | 242.193 / 242.765 | 0.982 | 21.69 |
+| 4 | Pipecat | 120 | 1.578 / 1.922 | 242.629 / 243.040 | 7.211 | 300.38 |
+
+![First audio latency of 450 paced streaming turns](../benchmarks/event-streaming.svg)
+
+### Effect of event-driven scheduling
+
+The new [dispatcher](runtime.md#how-the-dispatcher-wakes-up) uses Blood's standard readiness queue. The [earlier build](../benchmarks/v04-streaming.json) scanned connected clients and requested a 1.5 ms sleep between passes. Both runs used the same harness, PCM, reference adapters and client settings. The builds ran separately, so small timing differences include changes in host load.
+
+| Four isolated Bloodstream sessions | Previous | Event-driven |
+| --- | ---: | ---: |
+| Median first audio | 1.689 ms | 0.372 ms |
+| p95 first audio | 2.402 ms | 0.676 ms |
+| CPU per turn | 1.779 ms | 0.874 ms |
+| Combined RSS | 21.16 MiB | 21.56 MiB |
+
+This represents a 78% drop in median first-audio latency and a 51% drop in measured CPU per turn. Memory rose by 0.40 MiB across the four server processes. These local measurements isolate transport and scheduling overhead. They do not predict how long a live model takes to answer.
+
+### Buffered pipeline
+
+| Sessions | Engine | Turns | First audio median / p95 (ms) | Completion median / p95 (ms) | CPU ms / turn | RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Bloodstream | 30 | 0.213 / 0.283 | 85.261 / 85.476 | 0.284 | 4.92 |
+| 1 | Flowcat | 30 | 0.309 / 0.379 | 82.552 / 82.919 | 0.448 | 5.41 |
+| 1 | Pipecat | 30 | 1.171 / 1.588 | 42.613 / 43.261 | 1.676 | 75.19 |
+| 4 | Bloodstream | 120 | 0.375 / 0.656 | 84.413 / 85.427 | 0.208 | 19.73 |
+| 4 | Flowcat | 120 | 0.368 / 0.665 | 82.154 / 82.791 | 0.317 | 21.59 |
+| 4 | Pipecat | 120 | 1.502 / 2.141 | 42.930 / 43.495 | 1.994 | 300.52 |
+
+[View the 450 individual buffered turns](../benchmarks/event-buffered.svg) or compare with the [previous buffered run](../benchmarks/v04-buffered.json). Pipecat marks completion when it sends the second chunk. Bloodstream and Flowcat wait through that chunk’s duration. All three deliver 80 ms of audio, so the difference in completion time here mainly reflects the scheduling of the marker. Ten additional fixtures matched at the message level. The split echo check preserved every sample, with Pipecat grouping four incoming packets into two.
+
+### Test environment
+
+Measured on a shared Apple M5 Max running macOS 27.3.1 on arm64. Bloodstream used Blood 0.0.28 and Flowcat used rustc 1.97.1, both in release mode. The Pipecat environment used CPython 3.12.13, pipecat-ai 1.19.1.dev573, websockets 15.0.1 and psutil 7.2.2. Both reports record SHA-256 digests of the executables, Python adapter and expected PCM. Small differences, especially p95 on 30 turns, are sensitive to host scheduling.
+
+## Comparing the streaming runtime
+
+Use `--streaming-runtime` to measure the native `stream-mock` dispatcher. The default harness still measures the buffered `mock` pipeline. Keep the results separate because the replies, pacing and inter-turn intervals differ.
+
+| Workload | Input | Reply at 24 kHz | Minimum round interval |
+| --- | --- | --- | ---: |
+| Buffered | Four 20 ms packets | 80 ms silence in two 40 ms chunks | 120 ms |
+| Streaming | Four 20 ms packets | 240 ms triangle tone in twelve 20 ms chunks | 300 ms |
+
+Both workloads send 16 kHz mono PCM16 over IPv4 loopback. The client starts its clock just before sending `turn_end` and records receipt of the first PCM message and the `turn_done` marker. Those timings include any packets still awaiting processing on the server. In streaming mode the Rust and Python adapters match Bloodstream's tone and schedule each chunk against a 20 ms sample clock, including the last chunk's duration before the marker. The Pipecat adapter uses its serializer for this pacing and disables the default transport delay so the same audio is paced once.
+
+Before timing, streaming mode checks single-packet, four-packet and two-second inputs. The client checks **every returned sample, packet size and completion marker** on each measured turn. These fixtures exercise ordinary explicit turns. They do not establish parity for interruptions, provider inference, VAD or tool execution.
+
+Each connection has a separate server process on all three engines. By default each trial warms each process once, measures ten turns per connection, then exits. Three trials rotate engine order. Latencies pool turns using median and nearest-rank p95. CPU is summed server user and system time over the timed rounds divided by total turns. RSS is combined resident memory sampled at each trial's end and can count shared pages more than once. Resource columns report the median across trials. For many sessions sharing a single Bloodstream process, see the [load harness](load.md).
+
+### Repeat both workloads
+
+Set `py` using the [pinned Pipecat environment and Flowcat checkout](flowcat.md#reproduce). Rebuild the Rust adapter for the streaming mode.
+
+```sh
+blood build --release
+cargo build --locked --release --manifest-path benchmarks/flowcat/Cargo.toml
+rust=benchmarks/flowcat/target/release/flowcat-reference
+out=$(mktemp -d)
+"$py" -B benchmarks/test_compare.py
+"$py" -B benchmarks/compare.py --flowcat "$rust" --output "$out/buffered.json"
+"$py" -B benchmarks/compare.py --streaming-runtime --flowcat "$rust" --output "$out/streaming.json"
+"$py" -B benchmarks/plot.py "$out/buffered.json" > "$out/buffered.svg"
+"$py" -B benchmarks/plot.py "$out/streaming.json" > "$out/streaming.svg"
+```
 
 ## Phase 8 three engines
+
+[Phase 8 raw samples](../benchmarks/phase8.json)
 
 **All three engines preserved the audio samples.** Ten fixtures also matched
 byte for byte at the WebSocket message level. An eleventh fixture found a

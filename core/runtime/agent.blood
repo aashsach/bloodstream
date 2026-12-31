@@ -1,0 +1,103 @@
+namespace runtime
+
+/// One owner serializes the events for a conversation. A ticket can cross a
+/// worker boundary. Provider resources always stay with their owning dispatcher.
+@derive(Copy, Eq)
+pub enum Phase { Running, Draining, Closed, Failed }
+@derive(Copy, Eq)
+pub enum Kind { Recognition, Model, Tool, Speech, Background }
+
+@derive(Copy, Eq)
+pub struct Ticket {
+    session: u64
+    generation: u64
+    task: u64
+    kind: Kind
+}
+
+pub struct Agent {
+    session: u64 = 0
+    priv phase: Phase = .Running
+    priv generation: u64 = 0
+    priv active: bool = false
+    priv serial: u64 = 0
+    priv tasks: Vec<Ticket> = []
+    priv timers: Vec<Timer> = []
+    priv peak: u64 = 0
+    priv cancelled: u64 = 0
+    priv stale: u64 = 0
+}
+
+pub fn Agent.phase_of(a: Agent) -> Phase { a.phase }
+pub fn Agent.in_flight(a: Agent) -> u64 { a.tasks.len() }
+pub fn Agent.high_water(a: Agent) -> u64 { a.peak }
+pub fn Agent.cancelled_tasks(a: Agent) -> u64 { a.cancelled }
+pub fn Agent.stale_events(a: Agent) -> u64 { a.stale }
+pub fn Agent.current(a: Agent, generation: u64) -> bool { a.active && a.generation == generation }
+
+pub fn Agent.begin(mut a: Agent) -> u64 fails { services.Failure } {
+    if a.phase != .Running || a.active { fail services.Failure { reason: "agent cannot start a turn" } }
+    a.active = true
+    a.generation += 1
+    a.generation
+}
+
+pub fn Agent.schedule(mut a: Agent, kind: Kind) -> Ticket fails { services.Failure } {
+    if !a.active || a.tasks.len() >= 8 { fail services.Failure { reason: "agent task unavailable" } }
+    a.serial += 1
+    let ticket = Ticket { session: a.session, generation: a.generation, task: a.serial, kind }
+    a.tasks.push(ticket)
+    if a.tasks.len() > a.peak { a.peak = a.tasks.len() }
+    ticket
+}
+
+/// Complete at most once. Late or duplicate results cannot mutate the next turn.
+pub fn Agent.complete(mut a: Agent, ticket: Ticket) -> bool {
+    for i in 0..a.tasks.len() {
+        if a.tasks[i] == ticket {
+            let _ = a.tasks.swap_remove(i) ?? ticket
+            return true
+        }
+    }
+    a.stale += 1
+    false
+}
+
+pub fn Agent.finish(mut a: Agent) {
+    a.active = false
+    a.cancelled += a.tasks.len()
+    a.tasks = []
+    forget_turn_timers(mut a)
+    if a.phase == .Draining { a.close() }
+}
+
+pub fn Agent.interrupt(mut a: Agent) { a.finish() }
+
+/// Stop admitting turns but let work on the current turn drain.
+pub fn Agent.drain(mut a: Agent) {
+    if a.phase != .Running { return }
+    if a.active { a.phase = .Draining } else { a.close() }
+}
+
+pub fn Agent.close(mut a: Agent) {
+    if a.phase != .Failed { a.phase = .Closed }
+    a.active = false
+    a.cancelled += a.tasks.len()
+    a.tasks = []
+    a.timers = []
+}
+
+pub fn Agent.abort(mut a: Agent) {
+    a.close()
+    a.phase = .Failed
+}
+
+pub fn Agent.new(session: u64 = 0) -> Agent { Agent { session } }
+
+/// Remove a single ticket without invalidating sibling work. The owner must
+/// also ask the provider to stop any associated I/O.
+pub fn Agent.cancel(mut a: Agent, ticket: Ticket) -> bool {
+    if !a.complete(ticket) { return false }
+    a.cancelled += 1
+    true
+}

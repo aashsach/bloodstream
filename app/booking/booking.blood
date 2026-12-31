@@ -15,7 +15,7 @@ pub fn graph() -> flows.Graph {
     }
     let confirm = flows.Tool {
         name: "confirm_booking",
-        description: "Set confirmed to true for explicit consent or false for cancellation.",
+        description: "Use true only for a clear yes. Use false for cancellation or a corrected slot.",
         parameters: r#"{"type":"object","properties":{"confirmed":{"type":"boolean"}},"required":["confirmed"],"additionalProperties":false}"#
     }
     flows.Graph {
@@ -29,7 +29,7 @@ pub fn graph() -> flows.Graph {
             flows.Node {
                 name: "confirm",
                 wait_for_user: true,
-                prompt: "Ask the user to confirm the selected slot. Wait for their answer before calling confirm_booking. If unclear, ask again.",
+                prompt: "Ask the user to confirm the selected slot. Wait for their answer before calling confirm_booking. For a new slot, call confirm_booking with false to issue a revised offer. If unclear, ask again.",
                 tools: [confirm]
             },
             flows.Node { name: "booked", prompt: "Briefly confirm the demo appointment and its slot.", terminal: true },
@@ -39,6 +39,38 @@ pub fn graph() -> flows.Graph {
 }
 
 priv fn valid_slot(slot: str) -> bool { slot == "morning" || slot == "afternoon" }
+
+// Match a short explicit answer, never a substring such as "yes, but...".
+priv fn normalize(text: str) -> str {
+    std.text.lower(text).replace(",", " ").replace(".", " ").replace("!", " ").replace("?", " ").replace("  ", " ").trim()
+}
+
+priv fn selection(text: str) -> str {
+    let input = normalize(text)
+    let slot = ""
+    for word in input.split(" ") {
+        if word == "not" || word == "cancel" { return "" }
+        if valid_slot(word) {
+            if !slot.is_empty() && slot != word { return "" }
+            slot = word.clone()
+        }
+    }
+    slot
+}
+
+priv fn decision(text: str) -> Option<bool> {
+    match normalize(text) {
+        "yes" | "yes please" | "yes please do" | "confirm" | "confirmed" | "please book it" => .Some(true),
+        "no" | "no thanks" | "no thank you" | "cancel" | "no cancel" | "cancel it" | "please cancel" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn offer(slot: str, state: Map<str, str>) -> flows.Result {
+    let updated = state.clone()
+    updated.insert("slot", slot.clone())
+    flows.Result { content: "Confirm the $slot appointment?", state: updated, next: .Some("confirm") }
+}
 
 // Each tool accepts exactly one field. Reject extra or repeated keys too.
 priv fn arguments<T: std.Json>(json: str) -> T fails { services.Failure } {
@@ -60,16 +92,31 @@ pub layer Handlers: flows.Handlers {
         if node == "choose" && call.name == "choose_slot" {
             let slot = arguments<Selection>(call.arguments)?.slot
             if !valid_slot(slot) { fail services.Failure { reason: "invalid appointment slot" } }
-            let updated = state.clone()
-            updated.insert("slot", slot.clone())
-            return flows.Result { content: "Confirm the $slot appointment?", state: updated, next: .Some("confirm") }
+            let requested = selection(call.user_text)
+            if !requested.is_empty() && requested != slot {
+                fail services.Failure { reason: "slot disagrees with caller" }
+            }
+            return offer(slot, state)
         }
         if node == "confirm" && call.name == "confirm_booking" {
             let slot = state.get("slot") ?? ""
             if !valid_slot(slot) { fail services.Failure { reason: "no slot selected" } }
-            if !arguments<Decision>(call.arguments)?.confirmed {
+            let proposed = arguments<Decision>(call.arguments)?.confirmed
+            // A correction always invalidates consent. Re-entering the same
+            // node hides its tools until the caller hears the revised offer.
+            let corrected = selection(call.user_text)
+            if !corrected.is_empty() { return offer(corrected, state) }
+            let .Some(consent) = decision(call.user_text) else {
+                fail services.Failure { reason: "explicit confirmation required" }
+            }
+            if proposed != consent {
+                fail services.Failure { reason: "booking decision disagrees with caller" }
+            }
+            if !consent {
                 return flows.Result { content: "Booking cancelled.", state: state.clone(), next: .Some("cancelled") }
             }
+            // A yes cannot authorize a different or missing readback.
+            if selection(call.previous_reply) != slot { return offer(slot, state) }
             let label = if slot == "morning" { "Morning" } else { "Afternoon" }
             return flows.Result { content: "$label appointment booked.", state: state.clone(), next: .Some("booked") }
         }
@@ -91,13 +138,15 @@ pub layer Script: flows.Model {
         let name = request.tools[0].name.clone()
         let input = std.text.lower(last.content.trim())
         if name == "choose_slot" {
-            if !valid_slot(input) { return .Text("Morning or afternoon?") }
-            let args = std.json.encode(Selection { slot: input })
+            let slot = selection(input)
+            if slot.is_empty() { return .Text("Morning or afternoon?") }
+            let args = std.json.encode(Selection { slot })
             return .Invoke(flows.Call { id: "selection", name, arguments: args })
         }
         if name == "confirm_booking" {
-            if input != "yes" && input != "no" && input != "cancel" { return .Text("Please answer yes or no.") }
-            let args = std.json.encode(Decision { confirmed: input == "yes" })
+            let consent = decision(input)
+            if consent.is_none() && selection(input).is_empty() { return .Text("Please answer yes or no.") }
+            let args = std.json.encode(Decision { confirmed: consent ?? false })
             return .Invoke(flows.Call { id: "decision", name, arguments: args })
         }
         fail services.Failure { reason: "unexpected booking tool" }

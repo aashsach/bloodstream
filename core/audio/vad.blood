@@ -4,11 +4,11 @@ namespace audio
 /// only new audio, including the final quiet frame that ends the turn.
 @derive(Eq, Show)
 pub enum Event {
-    Quiet, Start(frames.Audio), Speech(frames.Audio), End(frames.Audio)
+    Quiet, Start(frames.Audio), Speech(frames.Audio), Limit(frames.Audio), End(frames.Audio)
 }
 
 /// Input is 20 ms of mono 16 kHz PCM16 per push. Threshold is RMS amplitude.
-/// A full minute of continuous input (including pre-roll) forces an end event.
+/// A minute of continuous input marks a segment without creating a false pause.
 pub struct Vad {
     threshold: u64 = 600
     start_frames: u64 = 3
@@ -56,10 +56,15 @@ pub fn Vad.push(mut v: Vad, clip: frames.Audio, decision: Option<bool> = .None) 
     }
     v.active += 1
     v.quiet = if voiced { 0u64 } else { v.quiet + 1 }
-    if v.quiet >= v.end_frames || v.active >= 3000 {
+    if v.quiet >= v.end_frames {
         v.active = 0
         v.quiet = 0
         return .End(clip.clone())
+    }
+    if v.active >= 3000 {
+        // Stay in speech. Only a real silence may re-arm onset detection.
+        v.active = 1
+        return .Limit(clip.clone())
     }
     .Speech(clip.clone())
 }

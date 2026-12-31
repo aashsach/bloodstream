@@ -1,0 +1,65 @@
+namespace runtime
+
+test "task results belong to one session and one generation and complete only once" {
+    let a = Agent { session: 7 }
+    let b = Agent { session: 8 }
+    let gen = a.begin()?
+    let _ = b.begin()?
+    let old = a.schedule(.Model)?
+    let other = b.schedule(.Model)?
+    assert !a.complete(other)
+    a.interrupt()
+    assert a.cancelled_tasks() == 1 && !a.current(gen)
+    let next = a.begin()?
+    let live = a.schedule(.Tool)?
+    assert !a.complete(old) && a.current(next)
+    a.drain()
+    assert a.phase_of() == .Draining && a.complete(live)
+    assert !a.complete(live) && a.stale_events() == 3
+    a.finish()
+    assert a.phase_of() == .Closed && (a.begin() ?? 0) == 0
+    b.abort()
+    assert b.phase_of() == .Failed && !b.complete(other)
+}
+
+test "monotonic deadlines rearm, expire and respect session and turn lifetimes" {
+    let a = Agent {}
+    a.arm("idle", 5, 200)?
+    let _ = a.begin()?
+    a.arm("turn", 10, 20, true)?
+    assert a.next_deadline() == 30
+    assert !a.expired("turn", 29) && a.expired("turn", 30)
+    a.arm("turn", 40, 1, true)?
+    assert !a.expired("turn", 30) && a.expired("turn", 41)
+    a.interrupt()
+    assert !a.expired("turn", 100) && a.expired("idle", 205)
+    assert a.next_deadline() == 205
+    a.disarm("idle")
+    assert a.next_deadline() == std.u64.MAX
+    assert !a.expired("idle", 500)
+}
+
+test "per session task limits are reusable after cancellation" {
+    let a = Agent {}
+    let _ = a.begin()?
+    for _ in 0..8u64 { let _ = a.schedule(.Background)? }
+    assert a.in_flight() == 8 && a.high_water() == 8
+    let rejected = try { let _ = a.schedule(.Tool)?; false } catch { services.Failure { .. } => true }
+    assert rejected
+    a.interrupt()
+    assert a.in_flight() == 0
+}
+
+test "one-shot and periodic timers coalesce missed ticks without drift" {
+    let a = Agent.new(77)
+    a.arm("refresh", 10, 10)?
+    assert a.take_due("refresh", 57, 10)
+    assert !a.take_due("refresh", 59, 10)
+    assert a.take_due("refresh", 60)
+    assert !a.take_due("refresh", 80)
+    let _ = a.begin()?
+    let job = a.schedule(.Background)?
+    let other = a.schedule(.Recognition)?
+    assert a.cancel(job) && a.complete(other)
+    assert !a.complete(job) && a.in_flight() == 0
+}

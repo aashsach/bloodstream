@@ -3,6 +3,7 @@ namespace openai
 pub extern service Curl {
     fn begin(url: [u8], auth: [u8], body: [u8], model: [u8], format: u8) -> u64 = "bloodstream_begin"
     fn poll(id: u64, mut output: [u8], mut used: u64) -> i32 = "bloodstream_poll"
+    fn wait_ns(id: u64) -> u64 = "bloodstream_curl_wait"
     fn cancel(id: u64) = "bloodstream_cancel"
     fn post(url: [u8], auth: [u8], body: [u8], model: [u8], format: u8, mut output: [u8], mut used: u64) -> i32 = "bloodstream_post"
 }
@@ -53,9 +54,21 @@ priv fn post(r: Request) -> Vec<u8> needs { Curl } fails { services.Failure } {
     buf.slice(0, used)
 }
 
-priv fn parse(data: [u8], chat: bool) -> str fails { std.json.Bad } {
+// Some compatible endpoints signal termination solely with [DONE]. If they
+// report a finish reason, only "stop" is a completed plain-text response.
+priv fn check_finish(choice: std.json.Cursor) fails { std.json.Bad, services.Failure } {
+    if choice.opt_str("finish_reason")? is .Some(reason) {
+        if reason != "stop" { fail services.Failure { reason: "incomplete chat completion" } }
+    }
+}
+
+priv fn parse(data: [u8], chat: bool) -> str fails { std.json.Bad, services.Failure } {
     let root = std.json.Cursor.new(data)
-    if chat { return root.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? }
+    if chat {
+        let choice = root.field("choices")?.index(0)?
+        check_finish(choice)?
+        return choice.field("message")?.field("content")?.as_str()?
+    }
     root.field("text")?.as_str()?
 }
 

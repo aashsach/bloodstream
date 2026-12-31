@@ -2,19 +2,24 @@
 
 All inference endpoints are local fixtures. The test never reads .env or opens devices.
 """
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import json
 import os
-from pathlib import Path
 import subprocess
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Event, Thread
 
-from websockets.sync.client import connect
 from websockets.exceptions import ConnectionClosedOK
+from websockets.sync.client import connect
 
 ROOT = Path(__file__).resolve().parents[1]
 PCM = b"\x00\x10" * 320
+# Unique samples over twice the native receive buffer. Any duplication, drop,
+# or reordering during pause/resume will change the delivered bytes.
+LARGE_PCM = b"".join(i.to_bytes(2, "little") for i in range(65536)) + b"xy"
+fragment_release = Event()
 first_heard = Event()
 stalled = Event()
 cancelled = Event()
@@ -87,6 +92,16 @@ class Provider(BaseHTTPRequestHandler):
                 stalled.set()
                 cancelled.wait(5)
                 return
+            if b"FRAGMENT" in body:
+                # Split an SSE message inside a multibyte character. Do not
+                # supply the rest until the client sees the preceding event.
+                self.wfile.write(
+                    b'data: {"type":"transcript.text.delta","delta":"caf"}\n\n'
+                    b'data: {"type":"transcript.text.done","text":"caf\xc3'
+                )
+                assert fragment_release.wait(5)
+                self.wfile.write(b'\xa9"}\n\n')
+                return
             if len(body) > 128000:
                 long_input.set()
             self.event({"type": "transcript.text.delta", "delta": "hel"})
@@ -94,6 +109,12 @@ class Provider(BaseHTTPRequestHandler):
         elif self.path == "/v1/chat/completions":
             req = json.loads(body)
             assert req["stream"]
+            if req["messages"][-1]["content"] == "café":
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"Large."}}]}\n\n'
+                    b'data: [DONE]\n\n'
+                )
+                return
             chat_requests.append(req["messages"])
             self.event({"choices": [{"delta": {"content": "First."}}]})
             # A buffering implementation deadlocks here. Require audible data
@@ -104,7 +125,10 @@ class Provider(BaseHTTPRequestHandler):
         else:
             assert speech
             text = json.loads(body)["input"].strip()
-            if text == "First.":
+            if text == "Large.":
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.wfile.write(LARGE_PCM)
+            elif text == "First.":
                 hold = barge_in.is_set()
                 self.wfile.write(b"ab" * 480)
                 if hold:
@@ -115,6 +139,39 @@ class Provider(BaseHTTPRequestHandler):
             else:
                 assert text == "Second."
                 self.wfile.write(b"ef" * 50)
+
+
+def check_backpressure(ws):
+    for cancel in (True, False):
+        fragment_release.clear()
+        ws.send(b"FRAGMENT")
+        ws.send("turn_end")
+        partial = json.loads(ws.recv(timeout=3))
+        assert partial == {"type": "user-transcription", "text": "caf", "final": False}
+        fragment_release.set()
+        final = json.loads(ws.recv(timeout=3))
+        assert final == {"type": "user-transcription", "text": "café", "final": True}
+        output = bytearray()
+        reports = []
+        while (frame := ws.recv(timeout=3)) != "turn_done":
+            if isinstance(frame, bytes):
+                if cancel and not output:
+                    ws.send("interrupt")
+                output.extend(frame)
+            elif frame == "interrupted":
+                assert cancel
+                break
+            else:
+                event = json.loads(frame)
+                if event["type"] == "metrics":
+                    reports.append(event["data"])
+        if cancel:
+            assert 0 < len(output) < len(LARGE_PCM) and not reports
+        else:
+            assert output == LARGE_PCM
+            (report,) = reports
+            assert report["turn"] == 1 and report["interrupted"] == 1
+            assert report["active_tasks"] == 0 and report["pcm_bytes"] == len(output)
 
 
 with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as http:
@@ -205,5 +262,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as http:
         assert events[3] == {"type": "user-transcription", "text": "hello", "final": True}
         assert events[6]["text"] == " Second."
         assert events[-1]["data"]["pcm_bytes"] == len(reply)
+    with client("stream-openai", path="/events") as ws:
+        check_backpressure(ws)
     http.shutdown()
-print("Continuous VAD, barge-in, cancellation, partial output and history passed")
+print("VAD, barge-in, cancellation, fragmented SSE, backpressure and history passed")

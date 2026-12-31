@@ -6,71 +6,6 @@ pub extern service Socket {
     fn close() = "bloodstream_rt_close"
 }
 
-// Audio arrives in response order, but a truncation offset is relative
-// to one (item_id, content_index), even when chunks are interleaved.
-priv struct AudioPart {
-    item: str
-    index: u64
-    total: u64 = 0
-}
-
-@derive(Copy)
-priv struct Span {
-    part: u64
-    bytes: u64
-}
-
-priv struct Playback {
-    id: str = ""
-    parts: Vec<AudioPart> = []
-    spans: Vec<Span> = []
-    done: bool = false
-    submitted: u64 = 0
-    pcm: std.bytes.Bytes = std.bytes.Bytes.new()
-}
-
-priv fn Playback.append(mut p: Playback, item: str, index: u64, pcm: [u8]) fails { services.Failure } {
-    if p.pcm.len() + pcm.len() > 4194304 {
-        fail services.Failure { reason: "Realtime playback backlog exceeded 4 MiB. Check the output device." }
-    }
-    let part = p.parts.len()
-    for i in 0..p.parts.len() {
-        if p.parts[i].index == index && p.parts[i].item == item { part = i; break }
-    }
-    if part == p.parts.len() {
-        if part >= 256 { fail services.Failure { reason: "Realtime response exceeded 256 audio parts" } }
-        p.parts.push(AudioPart { item: item.clone(), index })
-    }
-    let count = p.spans.len()
-    if count > 0 && p.spans[count - 1].part == part {
-        p.spans[count - 1].bytes += pcm.len()
-    } else {
-        if count >= 16384 { fail services.Failure { reason: "Too many interleaved Realtime audio chunks" } }
-        p.spans.push(Span { part, bytes: pcm.len() })
-    }
-    p.parts[part].total += pcm.len()
-    p.pcm.push_bytes(pcm)
-}
-
-priv fn Playback.truncations(p: Playback, queued: u64) -> Vec<str> {
-    let remaining = if p.submitted >= queued { p.submitted - queued } else { 0u64 }
-    let heard = Vec.filled<u64>(p.parts.len(), 0)
-    for span in p.spans {
-        if remaining == 0 { break }
-        let n = if remaining < span.bytes { remaining } else { span.bytes }
-        heard[span.part] += n
-        remaining -= n
-    }
-    let events: Vec<str> = []
-    for i in 0..p.parts.len() {
-        let part = p.parts[i]
-        if heard[i] < part.total {
-            events.push(truncate_event(part.item, part.index, heard[i]))
-        }
-    }
-    events
-}
-
 priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { services.Failure } {
     let b: Vec<u8> = std.sys.Random.bytes(4) ?? []
     if b.len() != 4 { fail services.Failure { reason: "WebSocket masking failed" } }
@@ -95,60 +30,10 @@ priv fn capture(mut ws: http.WsClient, mut vad: audio.Vad, transcribe: bool, cli
         .Quiet => (),
         .Start(data) => ws.send_text(append_audio(data)?, mask()?)?,
         .Speech(data) => ws.send_text(append_audio(data)?, mask()?)?,
-        .End(data) => {
+        .End(data) | .Limit(data) => {
             ws.send_text(append_audio(data)?, mask()?)?
             ws.send_text(r#"{"type":"input_audio_buffer.commit"}"#, mask()?)?
         },
-    }
-}
-
-priv fn output(mut p: Playback, simulated: bool) -> bool needs { local.Duplex } fails { services.Failure } {
-    if !p.pcm.is_empty() && (simulated || local.queued_bytes() < 9600) {
-        let n = if p.pcm.len() > 960 { 960u64 } else { p.pcm.len() }
-        if simulated || local.write(frames.Audio { pcm: p.pcm.view_of()[0..n].to_vec(), rate: 24000 })? {
-            p.pcm.consume(n)
-            p.submitted += n
-        }
-    }
-    p.done && p.pcm.is_empty() && (simulated || !local.pending()?)
-}
-
-priv fn handle(mut ws: http.WsClient, mut p: Playback, event: Event, simulated: bool, mut completed: u64)
-    needs { std.sys.Random, std.sys.Stdio, local.Duplex } fails { services.Failure, http.WsError } {
-    match event {
-        .Speech => {
-            let queued = if simulated { 0u64 } else { local.queued_bytes() }
-            if !simulated { local.interrupt()? }
-            for msg in p.truncations(queued) {
-                ws.send_text(msg, mask()?)?
-            }
-            p = Playback {}
-        },
-        .Created(id) => {
-            if !p.id.is_empty() { fail services.Failure { reason: "overlapping Realtime responses" } }
-            p = Playback { id: id.clone() }
-        },
-        .Audio { id, item, index, pcm } => {
-            if id != p.id || p.done { return }
-            p.append(item, index, pcm)?
-        },
-        .Done { id, status } => {
-            if id != p.id { return }
-            if status == "cancelled" {
-                if !simulated { local.interrupt()? }
-                p = Playback {}
-            } else if status == "completed" && !p.parts.is_empty() {
-                p.done = true
-            } else {
-                fail services.Failure { reason: "Realtime response failed or returned no audio" }
-            }
-        },
-        .Caption { item, text, final } => {
-            let kind = if final { "final" } else { "delta" }
-            std.sys.Stdio.eprintln("$kind ${std.json.encode(item)} ${std.json.encode(text)}")
-            if final { completed += 1 }
-        },
-        _ => (),
     }
 }
 
@@ -188,33 +73,39 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
     let guard = EchoGuard {}
     let ready = false
     defer { if ready && !simulated { local.close() } }
-    let p = Playback {}
+    let s = Session { life: runtime.Agent.new() }
+    defer { s.life.close() }
     let vad = audio.Vad.new(c.threshold, c.silence)
     let start = std.sys.Clock.now()
-    let last = start
-    let ping = start
-    let sent = start
+    s.life.arm("open", start, 10000000000)?
+    s.life.arm("idle", start, 45000000000)?
+    s.life.arm("ping", start, 15000000000)?
+    let stalled = false
     let next = start
     let tick = 0u64
     let buf = Vec.filled<u8>(16384, 0)
     loop {
         let now = std.sys.Clock.now()
-        if (!ready && now - start > 10000000000) || now - last > 45000000000 { return false }
+        if s.life.expired("open", now) || s.life.expired("idle", now) { return false }
         if ready && !simulated && local.stopping() { break }
-        if ready && now - ping > 15000000000 {
+        if ready && s.life.take_due("ping", now, 15000000000) {
             ws.send_ping([], mask()?)?
-            ping = now
         }
         if ws.has_tx() {
             let n = Socket.send(ws.tx_view())
             if n < 0 { return false }
-            if n == 0 && now - sent > 5000000000 { return false }
-            if n > 0 { ws.consume_tx(n.to_u64()); sent = now }
-        } else { sent = now }
+            if n == 0 {
+                if s.life.expired("write", now) { return false }
+                if !stalled { s.life.arm("write", now, 5000000000)?; stalled = true }
+            } else {
+                ws.consume_tx(n.to_u64())
+                if stalled { s.life.disarm("write"); stalled = false }
+            }
+        }
         let count = Socket.receive(mut buf.items.slice_mut(0, 16384))
         if count < 0 { return false }
         if count > 0 {
-            last = now
+            s.life.arm("idle", now, 45000000000)?
             let events: Vec<http.WsEvent> = []
             ws.receive(buf[0..count.to_u64()], mut events)?
             for event in events {
@@ -236,9 +127,10 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
                                 std.sys.Stdio.eprintln("Half-duplex mode. Wait for playback to finish before speaking.")
                             }
                             ready = true
+                            s.life.disarm("open")
                             std.sys.Stdio.eprintln("Realtime session ready")
                         } else if ready {
-                            handle(mut ws, mut p, ev, simulated, mut completed)?
+                            handle(mut ws, mut s, ev, simulated, mut completed)?
                         }
                     },
                     .Closed(_) => { return false },
@@ -248,12 +140,13 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
             while ws.has_pending_reply() { let _ok = ws.encode_next_reply(mask()?) }
         }
         if ready {
-            let drained = output(mut p, simulated)?
-            guard.observe(p.submitted > 0, now)
+            let drained = output(mut s.playback, simulated)?
+            guard.observe(s.playback.submitted > 0, now)
             if drained {
                 completed += 1
-                std.sys.Stdio.eprintln("Realtime played ${p.submitted} bytes")
-                p = Playback {}
+                std.sys.Stdio.eprintln("Realtime played ${s.playback.submitted} bytes")
+                s.life.finish()
+                s.playback = Playback {}
             }
             if c.limit > 0 && completed >= c.limit { break }
             if ws.tx_view().len() > 262144 { return false }
@@ -273,6 +166,7 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
         }
         if count == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }) }
     }
+    s.life.drain()
     ws.close(.NoStatus, mask()?)?
     let _sent = Socket.send(ws.tx_view())
     true
@@ -332,21 +226,4 @@ test "full duplex passes simultaneous speech at the native voice processing rate
     let clip = frames.Audio { pcm: Vec.filled<u8>(960, 11), rate: 24000 }
     guard.observe(true, 100)
     assert guard.filter(clip, 101) == clip
-}
-
-test "Realtime barge-in measures each audio part against physical playback" {
-    let p = Playback {}
-    p.append("first", 0, Vec.filled<u8>(480, 1))?
-    p.append("first", 0, Vec.filled<u8>(480, 2))?
-    p.append("next", 0, Vec.filled<u8>(960, 3))?
-    p.append("next", 1, Vec.filled<u8>(960, 4))?
-    p.append("next", 0, Vec.filled<u8>(480, 5))?
-    assert p.spans.len() == 4
-    assert p.pcm.len() == 3360 && p.pcm.view_of()[480] == 2 && p.pcm.view_of()[2880] == 5
-    p.submitted = 2880
-    // First item heard, then 10 ms of next, none of the second content part.
-    assert p.truncations(1440) == [truncate_event("next", 0, 480), truncate_event("next", 1, 0)]
-    assert p.truncations(0) == [truncate_event("next", 0, 960)]
-    p.submitted = 3360
-    assert p.truncations(0).is_empty()
 }

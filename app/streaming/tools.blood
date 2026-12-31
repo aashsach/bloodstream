@@ -1,0 +1,42 @@
+namespace streaming
+
+/// A worker never holds a session or native handle. Only a validated job
+/// crosses the channel. All writes to session state happen on the dispatcher.
+pub enum ToolOutcome { Completed(flows.Result), Failed(services.Failure) }
+pub struct ToolEvent { ticket: runtime.Ticket, call_id: str, outcome: ToolOutcome }
+
+pub fn execute(move job: ToolJob) -> ToolEvent needs { flows.Handlers } {
+    let work = job.invocation
+    let outcome: ToolOutcome = try {
+        .Completed(flows.Handlers.invoke(work.node, work.call, work.state)?)
+    } catch {
+        services.Failure { reason } => .Failed(services.Failure { reason }),
+    }
+    ToolEvent { ticket: job.ticket, call_id: work.call.id, outcome }
+}
+
+pub fn worker(jobs: std.sync.Channel<ToolJob>, results: std.sync.Channel<ToolEvent>, waker: std.sys.Waker)
+    needs { flows.Handlers } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if results.send(execute(move job)) is .Err(_) { break }
+        // Publish first. The dispatcher may drain several results on one wake.
+        waker.wake()
+    }
+}
+
+pub fn Session.deliver(mut s: Session, move event: ToolEvent) -> bool
+    needs { flows.Handlers } fails { services.Failure } {
+    if event.ticket.kind != .Tool || !s.life.complete(event.ticket) { return false }
+    s.turn.awaiting_tool = false
+    let .Some(m) = s.flow else { fail services.Failure { reason: "flow missing" } }
+    let .Some(p) = std.mem.replace(mut s.turn.pending, .None) else {
+        fail services.Failure { reason: "no pending flow" }
+    }
+    match move event.outcome {
+        .Failed(error) => fail error,
+        .Completed(result) => p.resolve_tool(m, event.call_id, move result)?,
+    }
+    s.turn.pending = .Some(p)
+    true
+}

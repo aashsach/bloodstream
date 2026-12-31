@@ -107,3 +107,21 @@ test "parallel branches retain input and stage order across batches" {
         assert parallel(input, branches, .Upstream, 0).outputs[0][1] == .Text("1BA")
     }
 }
+
+priv fn terminal_map(frame: frames.Frame, _direction: frames.Direction) -> frames.Frame {
+    if frame is .Text(_) { return .Cancel }
+    .Text("rewritten")
+}
+
+test "control frames bypass custom transforms and generated cancellation ends the pipeline" {
+    provide { mock.Speech(""), mock.Chat(""), mock.Voice(frames.Audio { pcm: [0, 0] }) } {
+        let p = Pipeline { stages: [.Map(terminal_map), .TTS] }
+        assert p.process(.Start, .Downstream) == .Start
+        assert p.process(.Interrupt, .Upstream) == .Interrupt
+        assert p.process(.End, .Downstream) == .End
+        let q = Pipeline { stages: [.Map(terminal_map), .Map(terminal_map)] }
+        assert q.process(.Start, .Downstream) == .Start
+        assert q.process(.Text("stop"), .Upstream) == .Cancel
+        assert q.process(.Text("late"), .Downstream) is .Error(_)
+    }
+}

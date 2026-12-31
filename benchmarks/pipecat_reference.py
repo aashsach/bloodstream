@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+import struct
 import sys
 
 from loguru import logger
@@ -30,9 +31,11 @@ from pipecat.workers.runner import WorkerRunner
 class RawFrames(FrameSerializer):
     """Buffer raw PCM until the same boundary used by Bloodstream's mock server."""
 
-    def __init__(self, echo):
+    def __init__(self, echo, streaming):
         super().__init__()
         self.echo = echo
+        self.streaming = streaming
+        self.next_send = None
         self.pcm = bytearray()
 
     async def deserialize(self, data):
@@ -54,8 +57,20 @@ class RawFrames(FrameSerializer):
 
     async def serialize(self, frame):
         if isinstance(frame, OutputAudioRawFrame):
+            if self.streaming:
+                # Match the other adapters' sample clock, including the last
+                # packet's duration before turn_done. No extra transport sleep.
+                loop = asyncio.get_running_loop()
+                if self.next_send is None:
+                    self.next_send = loop.time()
+                else:
+                    await asyncio.sleep(max(0, self.next_send - loop.time()))
+                self.next_send += len(frame.audio) / 48000
             return [frame.audio]
         if isinstance(frame, OutputTransportMessageFrame):
+            if self.streaming and self.next_send is not None:
+                await asyncio.sleep(max(0, self.next_send - asyncio.get_running_loop().time()))
+                self.next_send = None
             return [frame.message]
         return []
 
@@ -77,10 +92,22 @@ class Transform(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
-def mock_processors():
+def mock_processors(streaming):
     history = []
     reply = "Hello from Bloodstream"
     fixture = bytes(3840)
+
+    def synthesize(_):
+        data = fixture
+        if streaming:
+            # Match the server's 500 Hz triangle at 24 kHz for 240 ms.
+            phase = [(i + 12) % 48 for i in range(48)]
+            period = struct.pack("<48h", *((min(p, 48 - p) - 12) * 128 for p in phase))
+            data = period * 120
+        return [
+            OutputAudioRawFrame(data, 24000, 1),
+            OutputTransportMessageFrame("turn_done"),
+        ]
 
     def chat(transcript):
         history.extend([("user", transcript.text), ("assistant", reply)])
@@ -89,17 +116,13 @@ def mock_processors():
     return [
         Transform(InputAudioRawFrame, lambda _: [TranscriptionFrame("Hello", "user", "")]),
         Transform(TranscriptionFrame, chat),
-        Transform(
-            TextFrame,
-            lambda _: [
-                OutputAudioRawFrame(fixture, 24000, 1),
-                OutputTransportMessageFrame("turn_done"),
-            ],
-        ),
+        Transform(TextFrame, synthesize),
     ]
 
 
-async def serve(echo):
+async def serve(mode):
+    echo = mode == "echo"
+    streaming = mode == "stream-mock"
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
@@ -107,10 +130,11 @@ async def serve(echo):
         host="127.0.0.1",
         port=port,
         params=SingleClientWebsocketServerParams(
-            serializer=RawFrames(echo),
+            serializer=RawFrames(echo, streaming),
             audio_in_enabled=True,
             audio_out_enabled=True,
-            audio_out_10ms_chunks=4,
+            audio_out_10ms_chunks=2 if streaming else 4,
+            audio_out_skip_pacing=streaming,
             audio_out_end_silence_secs=0,
             audio_out_auto_silence=False,
         ),
@@ -118,7 +142,7 @@ async def serve(echo):
     processors = (
         [Transform(InputAudioRawFrame, lambda f: [OutputAudioRawFrame(f.audio, 16000, 1)])]
         if echo
-        else mock_processors()
+        else mock_processors(streaming)
     )
     worker = PipelineWorker(
         Pipeline([transport.input(), *processors, transport.output()]),
@@ -143,4 +167,4 @@ async def serve(echo):
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(sys.argv[1] == "echo"))
+    asyncio.run(serve(sys.argv[1]))

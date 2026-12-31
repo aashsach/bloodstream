@@ -1,6 +1,6 @@
 namespace streaming
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct Metrics {
     turn: u64
     stt_ms: u64
@@ -9,10 +9,28 @@ priv struct Metrics {
     total_ms: u64
     pcm_bytes: u64
     interrupted: u64
+    session_id: u64
+    generation: u64
+    active_tasks: u64
+    peak_tasks: u64
+    cancelled_tasks: u64
+    stale_events: u64
+    tool_calls: u64
 }
 
-/// One state machine per conversation. The only durable data is completed exchanges.
-pub struct Session {
+/// Only configuration is copyable. Never duplicate an active provider handle.
+pub struct Options {
+    config: openai.Config
+    scripted: bool = false
+    json_logs: bool = false
+    booking_flow: bool = false
+    timeout_ns: u64 = 120000000000
+}
+
+pub linear struct Session {
+    life: runtime.Agent = runtime.Agent.new(0)
+    timeout_ns: u64 = 120000000000
+    flow: Option<flows.Manager> = .None
     config: openai.Config
     scripted: bool = false
     json_logs: bool = false
@@ -25,7 +43,32 @@ pub struct Session {
     interrupted: u64 = 0
 }
 
+pub fn open(options: Options, id: u64) -> Session fails { services.Failure } {
+    let flow: Option<flows.Manager> = if options.booking_flow { .Some(new_booking(id)?) } else { .None }
+    Session {
+        config: options.config.clone(), scripted: options.scripted, json_logs: options.json_logs,
+        life: runtime.Agent.new(id), timeout_ns: options.timeout_ns, flow
+    }
+}
+
+pub fn Session.release(move s: Session) needs { openai.Curl } {
+    let Session { stt, chat, speech, life, .. } = move s
+    life.close()
+    openai.Stream.release(move stt)
+    openai.Stream.release(move chat)
+    openai.Stream.release(move speech)
+}
+
 pub struct Turn {
+    generation: u64 = 0
+    segmented: bool = false
+    pending: Option<flows.Pending> = .None
+    job: Option<ToolJob> = .None
+    awaiting_tool: bool = false
+    model_task: Option<runtime.Ticket> = .None
+    stt_task: Option<runtime.Ticket> = .None
+    tts_task: Option<runtime.Ticket> = .None
+    tool_calls: u64 = 0
     active: bool = false
     submitted: bool = false
     pcm: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -48,6 +91,7 @@ pub struct Turn {
 }
 
 pub fn Session.reset(mut s: Session) needs { openai.Curl } {
+    s.life.interrupt()
     s.stt.cancel()
     s.chat.cancel()
     s.speech.cancel()
@@ -61,10 +105,15 @@ pub fn Session.interrupt(mut s: Session) needs { openai.Curl } {
 
 pub fn Session.append(mut s: Session, a: frames.Audio) fails { services.Failure } {
     if s.turn.submitted { fail services.Failure { reason: "turn already submitted" } }
-    if !audio.valid(a) || a.rate != 16000 || s.turn.total + a.pcm.len() > audio.MAX_INPUT {
+    let size = if s.turn.segmented { s.turn.pcm.len() } else { s.turn.total }
+    if !audio.valid(a) || a.rate != 16000 || size + a.pcm.len() > audio.MAX_INPUT {
         fail services.Failure { reason: "expected up to 60 seconds of mono PCM16 at 16 kHz" }
     }
-    s.turn.active = true
+    if !s.turn.active {
+        if s.ended() { fail services.Failure { reason: "flow ended" } }
+        s.turn.generation = s.life.begin()?
+        s.turn.active = true
+    }
     s.turn.total += a.pcm.len()
     s.turn.pcm.push_bytes(a.pcm)
 }
@@ -73,9 +122,10 @@ pub fn Session.submit(mut s: Session) needs { std.sys.Clock } fails { services.F
     if !s.turn.active || s.turn.submitted { fail services.Failure { reason: "empty or duplicate turn" } }
     s.turn.submitted = true
     s.turn.submitted_at = std.sys.Clock.now()
+    s.life.arm("turn", s.turn.submitted_at, s.timeout_ns, true)?
 }
 
-priv fn Turn.elapsed(t: Turn) -> u64 needs { std.sys.Clock } {
+pub fn Turn.elapsed(t: Turn) -> u64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - t.submitted_at) / 1000000
 }
 
@@ -84,7 +134,15 @@ pub fn phrase_end(text: str, start: u64, done: bool) -> u64 {
     let space = start
     for i in start..text.len() {
         let b = text.byte(i)
-        if b == 10 || b == 33 || b == 63 || (b == 46 && (i + 1 == text.len() || text.byte(i+1) == 32)) { return i + 1 }
+        if b == 10 || b == 33 || b == 63 { return i + 1 }
+        if b == 46 {
+            // A delta ending in "2." may be followed by the cents in "2.50".
+            if i + 1 == text.len() {
+                if !done && i > start && text.byte(i-1) >= 48 && text.byte(i-1) <= 57 { return start }
+                return i + 1
+            }
+            if text.byte(i+1) == 32 { return i + 1 }
+        }
         if b == 32 {
             space = i + 1
             if i - start >= 96 { return space }
@@ -121,10 +179,12 @@ priv fn Session.recognize(mut s: Session)
         match event {
             .Delta(text) => s.turn.partial.push(text),
             .Done(text) => {
+                complete(mut s.life, mut s.turn.stt_task)?
                 let segment = text.trim()
                 if !segment.is_empty() {
                     if !s.turn.transcript.is_empty() { s.turn.transcript.push(" ") }
                     s.turn.transcript.push(segment)
+                    if s.turn.transcript.len() > 65536 { fail services.Failure { reason: "transcript limit" } }
                 }
                 s.turn.partial = ""
                 s.turn.recognizing = false
@@ -140,8 +200,13 @@ priv fn Session.recognize(mut s: Session)
         let n = if s.turn.submitted { s.turn.pcm.len() } else { boundary(s.turn.pcm) }
         let clip = frames.Audio { pcm: s.turn.pcm.view_of()[0..n].to_vec() }
         s.turn.pcm.consume(n)
-        if s.scripted { s.turn.transcript = "Hello" }
+        if s.scripted {
+            s.turn.transcript = if s.flow is .Some(m) {
+                if m.node() == "confirm" { "yes" } else { "morning" }
+            } else { "Hello" }
+        }
         else {
+            s.turn.stt_task = .Some(s.life.schedule(.Recognition)?)
             s.stt.transcribe(s.config, clip)?
             s.turn.recognizing = true
         }
@@ -150,7 +215,10 @@ priv fn Session.recognize(mut s: Session)
     if !s.turn.submitted { return }
     if s.turn.transcript.trim().is_empty() { fail services.Failure { reason: "empty transcript" } }
     s.turn.stt_ms = s.turn.elapsed()
-    if !s.scripted {
+    if s.flow is .Some(m) {
+        s.turn.pending = .Some(flows.begin(m, s.turn.transcript)?)
+    } else if !s.scripted {
+        s.turn.model_task = .Some(s.life.schedule(.Model)?)
         let messages: Vec<services.Message> = [services.Message { role: "system", content: "You are a voice assistant. Answer briefly in plain spoken sentences, without markdown." }]
         for m in s.history { messages.push(m.clone()) }
         messages.push(services.Message { role: "user", content: s.turn.transcript.clone() })
@@ -160,6 +228,7 @@ priv fn Session.recognize(mut s: Session)
 }
 
 priv fn Session.generate(mut s: Session) needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+    if s.flow.is_some() { return advance_flow(mut s)? }
     let event: openai.Event = if s.scripted {
         if s.turn.answer.is_empty() { .Delta("Hello from Bloodstream.") } else { .Done(s.turn.answer.clone()) }
     } else { s.chat.poll()? }
@@ -170,6 +239,7 @@ priv fn Session.generate(mut s: Session) needs { openai.Curl, std.sys.Clock } fa
             if s.turn.answer.len() > 16384 { fail services.Failure { reason: "reply too long" } }
         },
         .Done(text) => {
+            if !s.scripted { complete(mut s.life, mut s.turn.model_task)? }
             if text.trim().is_empty() || text != s.turn.answer { fail services.Failure { reason: "incomplete chat stream" } }
             s.turn.generated = true
         },
@@ -184,7 +254,7 @@ priv fn Session.synthesize(mut s: Session) needs { openai.Curl } fails { service
     if s.turn.synthesizing {
         match s.speech.poll()? {
             .Audio(pcm) => s.turn.output.push_bytes(pcm),
-            .Done(_) => { s.turn.synthesizing = false },
+            .Done(_) => { complete(mut s.life, mut s.turn.tts_task)?; s.turn.synthesizing = false },
             .Pending => (),
             _ => fail services.Failure { reason: "unexpected synthesis event" },
         }
@@ -198,6 +268,7 @@ priv fn Session.synthesize(mut s: Session) needs { openai.Curl } fails { service
         if phrase.trim().is_empty() { return }
         if s.scripted { s.turn.output.push_bytes(mock.beep().pcm) }
         else {
+            s.turn.tts_task = .Some(s.life.schedule(.Speech)?)
             s.speech.speak(s.config, phrase)?
             s.turn.synthesizing = true
         }
@@ -209,10 +280,38 @@ priv fn Session.synthesize(mut s: Session) needs { openai.Curl } fails { service
 
 /// Each tick polls both workers so synthesis of phrase N overlaps generation of N+1.
 pub fn Session.tick(mut s: Session) needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
-    if !s.turn.active || s.turn.finished { return }
+    if !s.turn.active { return }
+    if !s.life.current(s.turn.generation) { fail services.Failure { reason: "stale turn" } }
+    if s.turn.submitted && s.life.expired("turn", std.sys.Clock.now()) {
+        fail services.Failure { reason: "turn timeout" }
+    }
+    if s.turn.finished { return }
     if !s.turn.generating { s.recognize()?; return }
     if !s.turn.generated { s.generate()? }
     s.synthesize()?
+}
+
+/// Delay before another tick can make progress without a socket or tool event.
+/// A full speech queue waits for playback to create space.
+pub fn Session.wait_ns(s: Session) -> u64 needs { openai.Curl } {
+    if !s.turn.active || s.turn.finished || s.turn.awaiting_tool { return std.u64.MAX }
+    if !s.turn.generating {
+        if s.turn.recognizing { return s.stt.wait_ns() }
+        if s.turn.submitted || s.turn.pcm.len() >= 160000 { return 0 }
+        return std.u64.MAX
+    }
+    let delay = std.u64.MAX
+    if !s.turn.generated {
+        if s.scripted || s.turn.model_task.is_none() { return 0 }
+        delay = s.chat.wait_ns()
+    }
+    if s.turn.output.len() < 9600 {
+        if s.turn.synthesizing { delay = std.num.min(delay, s.speech.wait_ns()) }
+        else if s.turn.generated || phrase_end(s.turn.answer, s.turn.spoken, false) > s.turn.spoken {
+            return 0
+        }
+    }
+    delay
 }
 
 pub fn Session.next(s: Session) -> Option<frames.Audio> {
@@ -233,6 +332,9 @@ pub fn Session.drained(s: Session) -> bool { s.turn.finished && s.turn.output.is
 /// Serialize counters without exposing the conversation or provider configuration.
 pub fn Session.metrics(s: Session, turn: u64) -> str needs { std.sys.Clock } {
     std.json.encode(Metrics {
+        session_id: s.life.session, generation: s.turn.generation, active_tasks: s.life.in_flight(),
+        peak_tasks: s.life.high_water(), cancelled_tasks: s.life.cancelled_tasks(),
+        stale_events: s.life.stale_events(), tool_calls: s.turn.tool_calls,
         turn: turn, stt_ms: s.turn.stt_ms, first_token_ms: s.turn.token_ms,
         first_audio_ms: s.turn.first_ms, total_ms: s.turn.elapsed(),
         pcm_bytes: s.turn.bytes, interrupted: s.interrupted
@@ -240,15 +342,20 @@ pub fn Session.metrics(s: Session, turn: u64) -> str needs { std.sys.Clock } {
 }
 
 /// Commit only after the transport has drained and the turn can no longer be interrupted.
-pub fn Session.commit(mut s: Session) -> str needs { openai.Curl, std.sys.Clock } {
+pub fn Session.commit(mut s: Session) -> str needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
     assert s.drained()
-    if s.history.len() >= 24 { s.history = s.history.slice(2, s.history.len()) }
-    s.history.push(services.Message { role: "user", content: s.turn.transcript.clone() })
-    s.history.push(services.Message { role: "assistant", content: s.turn.answer.clone() })
+    if s.flow.is_some() {
+        commit_flow(mut s)?
+    } else {
+        if s.history.len() >= 24 { s.history = s.history.slice(2, s.history.len()) }
+        s.history.push(services.Message { role: "user", content: s.turn.transcript.clone() })
+        s.history.push(services.Message { role: "assistant", content: s.turn.answer.clone() })
+    }
     s.completed += 1
     let line = if s.json_logs {
         s.metrics(s.completed)
     } else { "turn=${s.completed} stt_ms=${s.turn.stt_ms} first_token_ms=${s.turn.token_ms} first_audio_ms=${s.turn.first_ms} total_ms=${s.turn.elapsed()} pcm_bytes=${s.turn.bytes} interrupted=${s.interrupted}" }
-    s.reset()
+    s.life.finish()
+    s.turn = Turn {}
     line
 }

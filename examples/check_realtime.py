@@ -40,6 +40,16 @@ def audio(ws, rid, count, *, item=None, index=0):
     )
 
 
+def truncation(ws, item, index=0):
+    while True:
+        msg = receive(ws)
+        if msg["type"] != "input_audio_buffer.append":
+            break
+    assert msg["type"] == "conversation.item.truncate", msg["type"]
+    assert msg["item_id"] == item and msg["content_index"] == index
+    return msg["audio_end_ms"]
+
+
 def conversation(ws):
     assert len(append(ws)) == 960
     send(ws, "response.created", response={"id": "a"})
@@ -47,13 +57,41 @@ def conversation(ws):
     send(ws, "input_audio_buffer.speech_started")
     audio(ws, "a", 500)
     send(ws, "response.done", response={"id": "a", "status": "cancelled"})
-    while True:
-        msg = receive(ws)
-        if msg["type"] != "input_audio_buffer.append":
-            break
-    assert msg["type"] == "conversation.item.truncate", msg["type"]
-    assert msg["item_id"] == "item-a" and msg["content_index"] == 0
-    assert 0 <= msg["audio_end_ms"] < 2000
+    assert 0 <= truncation(ws, "item-a") < 2000
+    finish_two_turns(ws)
+
+
+def interruption_order(ws):
+    # Let the simulated speaker drain 20 ms. Later audio must be cut at
+    # this frozen offset even though no backlog existed at speech onset.
+    append(ws)
+    send(ws, "response.created", response={"id": "heard"})
+    audio(ws, "heard", 480)
+    for _ in range(3):
+        append(ws)
+    send(ws, "input_audio_buffer.speech_started")
+    send(ws, "response.created", response={"id": "next"})
+    audio(ws, "heard", 480)
+    audio(ws, "heard", 480)
+    audio(ws, "heard", 480, index=1)
+    audio(ws, "heard", 480, item="late-item")
+    send(ws, "response.done", response={"id": "heard", "status": "cancelled"})
+    assert truncation(ws, "item-heard") == 20
+    assert truncation(ws, "item-heard", 1) == 0
+    assert truncation(ws, "late-item") == 0
+
+    # Cancellation can reach the client before speech_started. Cut the
+    # unheard backlog once, then ensure the next turn still completes.
+    audio(ws, "next", 48000)
+    send(ws, "response.done", response={"id": "next", "status": "cancelled"})
+    send(ws, "input_audio_buffer.speech_started")
+    assert 0 <= truncation(ws, "item-next") < 2000
+    for _ in range(3):
+        append(ws)
+    finish_two_turns(ws)
+
+
+def finish_two_turns(ws):
     for rid in ["b", "c"]:
         send(ws, "response.created", response={"id": rid})
         # A single response may span several output items or content parts.
@@ -157,6 +195,8 @@ def check(case):
                 transcript(ws)
             elif case == "speaker":
                 speaker(ws)
+            elif case == "interruption_order":
+                interruption_order(ws)
             else:
                 conversation(ws)
             list(ws)
@@ -178,7 +218,7 @@ def check(case):
                 ),
             }
             command = [ROOT / "bloodstream", mode, "--simulate"]
-            if case == "conversation":
+            if case in ("conversation", "interruption_order"):
                 command.append("--headphones")
             result = subprocess.run(
                 command,
@@ -209,5 +249,5 @@ def check(case):
 
 
 if __name__ == "__main__":
-    for scenario in ("speaker", "conversation", "transcript", "error"):
+    for scenario in ("speaker", "conversation", "interruption_order", "transcript", "error"):
         check(scenario)

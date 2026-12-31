@@ -276,3 +276,76 @@ test "empty input and empty model replies cannot commit a turn" {
         assert m.messages().is_empty()
     }
 }
+
+test "deferred tool results require matching IDs and explicit commit" {
+    provide { Trace } {
+        let m = start(journey())?
+        let p = begin(m, "hello")?
+        let job = p.dispatch(m, local_call())?
+        assert job.call.user_text == "hello"
+        assert job.node == "start"
+        let waiting = try { let _ = p.request(m)?; false } catch { services.Failure { .. } => true }
+        assert waiting
+        let wrong = try {
+            p.resolve_tool(m, "late", Result { content: "wrong", state: Map.new<str,str>() })?
+            false
+        } catch { services.Failure { .. } => true }
+        assert wrong
+        let result = Handlers.invoke(job.node, job.call, job.state)?
+        p.resolve_tool(m, job.call.id, move result)?
+        let request = p.request(m)?
+        assert request.history.len() == 3
+        assert request.history[2].call_id == job.call.id
+        assert p.resume(m, .Text("ok"))? == .Some("ok")
+        assert m.messages().is_empty()
+        assert m.value("events") == .Some("/one/two")
+        m.commit(move p)?
+        assert m.value("events") == .Some("/one/two/start.route")
+        assert m.messages().len() == 4
+    }
+}
+
+test "stale, cross-session and unfinished flow work cannot commit" {
+    provide { Trace } {
+        let m = start(journey(), Map.new<str, str>(), 1)?
+        let other = start(journey(), Map.new<str, str>(), 2)?
+        let unfinished = begin(m, "incomplete")?
+        let premature = try { m.commit(move unfinished)?; false } catch { services.Failure { .. } => true }
+        assert premature
+        let p = begin(m, "first")?
+        assert p.resume(m, .Text("answer"))? == .Some("answer")
+        let stale = p.clone()
+        let misrouted = p.clone()
+        let rejected = try { other.commit(move misrouted)?; false } catch { services.Failure { .. } => true }
+        assert rejected && other.messages().is_empty()
+        m.commit(move p)?
+        let duplicate = try { m.commit(move stale)?; false } catch { services.Failure { .. } => true }
+        assert duplicate && m.messages().len() == 2
+        let pending = begin(m, "late")?
+        m.close()?
+        let stopped = try { let _ = pending.resume(m, .Text("late"))?; false } catch { services.Failure { .. } => true }
+        assert stopped && m.messages().len() == 2
+    }
+}
+
+test "history limits retain entire exchanges with paired tool calls" {
+    provide { Trace } {
+        let graph = journey()
+        graph.max_history = 5
+        let m = start(graph)?
+        for i in 0..20u64 {
+            let p = begin(m, "input $i")?
+            assert p.resume(m, .Invoke(local_call()))?.is_none()
+            let request = p.request(m)?
+            assert request.history.len() == 3
+            assert request.history[0].content == "input $i"
+            assert request.history[1].call.is_some()
+            assert request.history[2].call_id == "first"
+            assert p.resume(m, .Text("ok"))? == .Some("ok")
+            m.commit(move p)?
+            assert m.messages().len() == 4
+        }
+        graph.max_history = 1
+        assert rejected(graph)
+    }
+}

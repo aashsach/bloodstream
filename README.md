@@ -36,6 +36,8 @@ Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known
 
 ### Conversation flows
 
+The [agent runtime](docs/runtime.md) serves chat and booking sessions in the same process. Start `./bloodstream stream-mock --serve` and connect to `/events` for chat or `/booking/events` for a booking. A slow model request can remain pending while another session gets its response.
+
 Try a two-turn booking with [Flow Manager](docs/flows.md). The first turn picks a slot. The next turn can confirm or cancel it. The example keeps its own session state and never contacts a calendar.
 
 ```sh
@@ -46,9 +48,14 @@ Try a two-turn booking with [Flow Manager](docs/flows.md). The first turn picks 
 ./bloodstream flow-demo afternoon no
 # [confirm] Confirm the afternoon appointment?
 # [cancelled] Booking cancelled.
+
+./bloodstream flow-demo morning "actually afternoon" yes
+# [confirm] Confirm the morning appointment?
+# [confirm] Confirm the afternoon appointment?
+# [booked] Afternoon appointment booked.
 ```
 
-Use `flow-openai` for live text or `local-flow` for a microphone conversation on macOS. Both require an OpenAI key and can incur charges.
+Use `flow-openai` for live text or `local-openai --booking` for a continuous microphone conversation on macOS. Both require an OpenAI key and can incur charges. The original `local-flow` demo records one short utterance at a time.
 
 ### Browser playground
 
@@ -134,7 +141,7 @@ pub fn voice() -> Pipeline { Pipeline { stages: [.STT, .LLM, .TTS] } }
 
 The [streaming session](app/streaming/session.blood) runs capture, chat and synthesis concurrently. It sends completed audio segments for transcription, reads text deltas, and starts synthesizing the first phrase while chat continues generating. Voice activity detection (VAD) uses 60 ms of onset and up to 200 ms of pre-roll.
 
-When speech resumes, the [local loop](app/streaming/microphone.blood) stops queued playback and cancels outstanding requests. Only completed exchanges enter the next prompt. The session retains the last 12 pairs. A canceled request may already have consumed provider tokens.
+When speech resumes, the [local loop](app/streaming/microphone.blood) stops queued playback and cancels outstanding requests. Only completed exchanges enter the next prompt. Chat retains the last 12 pairs. [Flows](docs/flows.md) have a configurable budget that keeps tool calls with their results. A canceled request may already have consumed provider tokens.
 
 Three transports share the same frame types. [Memory](core/memory/memory.blood) uses a bounded queue, [local audio](app/transports/local/audio.blood) captures 20 ms buffers, and [WebSocket](app/transports/websocket/session.blood) paces output in chunks of up to 40 ms.
 
@@ -154,6 +161,7 @@ Choose a pipeline with separate recognition, chat and synthesis stages, or conne
 | Area | Working today | Current boundary |
 | --- | --- | --- |
 | Pipeline | Ordered frames, reverse routing, bounded queues, interruption, history rollback | One active reply per conversation |
+| [Agent runtime](docs/runtime.md) | Per-session deadlines, deferred tools, stale result rejection and graceful drain | WebSocket routes offer chat and a booking example. Custom graphs use the Blood API. |
 | Local audio | Continuous microphone and speaker queues on macOS, energy VAD and barge-in | Native modes use default devices. The optional DSP client provides echo cancellation. |
 | WebRTC | Browser audio, SmallWebRTC signaling and RTVI voice events | Local Python bridge, up to 16 audio peers, host ICE only |
 | WebSocket | Raw PCM or Protobuf, explicit or automatic turns, streaming audio | Multi-session serving requires a streaming mode and `--serve` |
@@ -175,15 +183,16 @@ For a synthesized reply, switch to `./bloodstream stream-mock` or `./bloodstream
 
 ## Benchmarks
 
-One Bloodstream process served **500 concurrent WebSocket sessions** in a local [streaming load test](docs/load.md). The latency test opened up to 32 connections at a time. In a separate [burst test](docs/load.md#connection-bursts), all 20 batches of 500 simultaneous opens completed without a reset or retry.
+One Bloodstream process served **1,000 concurrent WebSocket sessions** in the [v0.4 load test](docs/load.md). All 5,000 turns in that group delivered the full 240 ms reply. The driver opened up to 32 connections at a time. In a separate [interruption check](docs/load.md#interruptions), the server acknowledged 99% of interruptions within 0.09 ms.
 
-| Connected clients | Median time to first audio | p99 |
-| ---: | ---: | ---: |
-| 10 | 13.25 ms | 13.91 ms |
-| 100 | 14.17 ms | 16.77 ms |
-| 500 | 20.48 ms | 28.65 ms |
+| Connected clients | First audio p50 / p99 | Server CPU ms / turn | Peak sampled RSS |
+| ---: | ---: | ---: | ---: |
+| 10 | 0.53 / 1.08 ms | 0.480 | 5.77 MiB |
+| 100 | 2.24 / 4.02 ms | 0.236 | 10.45 MiB |
+| 500 | 3.02 / 9.25 ms | 0.109 | 31.28 MiB |
+| 1,000 | 3.70 / 17.07 ms | 0.085 | 57.22 MiB |
 
-A separate two-minute soak completed 5,000 turns. Both tests used mock providers and excluded model inference and physical audio. See the [three-engine comparison](docs/benchmarks.md#phase-8-three-engines) for 450 timed turns and protocol checks.
+The [three-engine comparison](docs/benchmarks.md#v04-three-engine-results) covers 900 timed turns with one process per session. With four streaming sessions, median first audio was **0.372 ms for Bloodstream**, 0.367 ms for Flowcat and 1.578 ms for Pipecat. [Switching from periodic polling to Blood’s readiness queue](docs/benchmarks.md#effect-of-event-driven-scheduling) reduced measured CPU per streaming turn by 51%. Both workloads use local mock providers and exclude model inference and physical audio.
 
 ## Verification
 
@@ -192,6 +201,8 @@ Run `blood test` for the native suite. The [loopback suite](examples/check_loopb
 | Check | What passed |
 | --- | --- |
 | [Pipeline](core/pipeline/pipeline_tests.blood) | Frame order in both directions, a capacity-one queue, cancellation, graceful drain and rollback |
+| [Agent runtime](examples/check_runtime.py) | Concurrent chat and booking, model timeout, rollback, cancellation and a fresh booking after interruption |
+| [Readiness](examples/check_readiness.py) | Buffered input, partial frames, idle handshakes, tool wakeups and independent playback timers |
 | [Audio](core/audio/audio_tests.blood) and [devices](app/transports/local/audio_tests.blood) | WAV headers, partial chunks, timestamps, simulated microphone and speaker failures |
 | [Wire format](app/serializers/protobuf_tests.blood) | Explicit zero timestamps, empty interruption frames and malformed input |
 | [Native loopback](examples/check_loopback.py) | Byte-identical WAV echo, Python Protobuf round trips, paced output and listener teardown |
@@ -211,6 +222,7 @@ uv run --no-project --with 'websockets>=15' python -B examples/check_sessions.py
 uv run --no-project --with 'websockets>=15' python -B examples/check_providers.py
 uv run --no-project --with 'websockets>=15' python -B examples/check_realtime.py
 python3 -B examples/check_flows.py
+uv run --no-project --with websockets==15.0.1 python -B examples/check_runtime.py
 ```
 
 See the [interoperability guide](docs/websocket.md#interoperability-checks) to run the Protobuf checks.

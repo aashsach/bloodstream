@@ -15,7 +15,7 @@ enum Stage {
     Echo,
     Transcribe,
     Chat(Vec<String>),
-    Synthesize,
+    Synthesize { streaming: bool },
     Output(mpsc::Sender<Arc<AudioFrame>>),
 }
 
@@ -26,7 +26,7 @@ impl FrameProcessor for Stage {
             Self::Echo => "Echo",
             Self::Transcribe => "MockSTT",
             Self::Chat(_) => "MockLLM",
-            Self::Synthesize => "MockTTS",
+            Self::Synthesize { .. } => "MockTTS",
             Self::Output(_) => "Output",
         }
     }
@@ -47,8 +47,20 @@ impl FrameProcessor for Stage {
                 history.extend([text, reply.clone()]);
                 Frame::Text(reply)
             }
-            (Self::Synthesize, Direction::Downstream, Frame::Text(_)) => {
-                Frame::OutputAudio(Arc::new(AudioFrame::mono(vec![0; 1920], 24000)))
+            (Self::Synthesize { streaming }, Direction::Downstream, Frame::Text(_)) => {
+                let pcm = if *streaming {
+                    // One 500 Hz triangle period repeated for 240 ms at 24 kHz.
+                    let period: Vec<i16> = (0..48)
+                        .map(|i| {
+                            let phase = (i + 12) % 48;
+                            (phase.min(48 - phase) - 12) * 128
+                        })
+                        .collect();
+                    period.repeat(120)
+                } else {
+                    vec![0; 1920]
+                };
+                Frame::OutputAudio(Arc::new(AudioFrame::mono(pcm, 24000)))
             }
             (Self::Output(tx), Direction::Downstream, Frame::OutputAudio(audio)) => {
                 let _ = tx.send(audio).await;
@@ -63,10 +75,11 @@ impl FrameProcessor for Stage {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let echo = match std::env::args().nth(1).as_deref() {
-        Some("echo") => true,
-        Some("mock") => false,
-        _ => return Err("expected echo or mock".into()),
+    let (echo, streaming) = match std::env::args().nth(1).as_deref() {
+        Some("echo") => (true, false),
+        Some("mock") => (false, false),
+        Some("stream-mock") => (false, true),
+        _ => return Err("expected echo, mock or stream-mock".into()),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     println!("Listening on ws://{}", listener.local_addr()?);
@@ -80,7 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec![
             Stage::Transcribe,
             Stage::Chat(Vec::new()),
-            Stage::Synthesize,
+            Stage::Synthesize { streaming },
         ]
     };
     let pipeline = Pipeline::new(
@@ -130,7 +143,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let out = rx.recv().await.ok_or("pipeline stopped")?;
         let start = tokio::time::Instant::now();
         let mut written = 0;
-        for part in out.pcm.chunks(out.sample_rate as usize / 25) {
+        let packets_per_second = if streaming { 50 } else { 25 };
+        let samples_per_packet = out.sample_rate as usize / packets_per_second;
+        for part in out.pcm.chunks(samples_per_packet) {
             let data: Vec<u8> = part.iter().flat_map(|s| s.to_le_bytes()).collect();
             ws.send(Message::binary(data)).await?;
             written += part.len();

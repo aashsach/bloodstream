@@ -8,6 +8,9 @@ priv fn validate(graph: Graph) fails { services.Failure } {
     if graph.max_calls == 0 || graph.max_calls > 64 {
         fail services.Failure { reason: "max_calls must be between 1 and 64" }
     }
+    if graph.max_history < 2 || graph.max_history > 4096 {
+        fail services.Failure { reason: "max_history must be between 2 and 4096" }
+    }
     let nodes = Set.new<str>()
     for node in graph.nodes {
         require_name(node.name)?
