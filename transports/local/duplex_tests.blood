@@ -1,0 +1,44 @@
+namespace local
+
+test "duplex output drains while microphone input arrives and interrupt cuts playback" {
+    let a = frames.Audio { pcm: Vec.filled<u8>(640, 0) }
+    provide { Simulated([a.clone(), a.clone()]) } {
+        open()?
+        defer close()
+        let vad = audio.Vad.new(600, 25)
+        assert !stopping()
+        assert write(a)?
+        assert write(a)?
+        assert pending()?
+        assert PlaybackLog.submitted_bytes() == 1920
+        let frame = read()?
+        assert frame == .Some(a.clone())
+        if frame is .Some(clip) { assert vad.push(clip)? == .Quiet }
+        assert pending()?
+        interrupt()?
+        assert PlaybackLog.discarded_bytes() == 960
+        assert !pending()?
+        assert read()? == .Some(a.clone())
+        assert stopping()
+    }
+}
+
+test "duplex bounded playback rejects oversized frames and supports retry" {
+    provide { Simulated([]) } {
+        open()?
+        defer close()
+        let full = frames.Audio { rate: 24000, pcm: Vec.filled<u8>(48000, 0) }
+        let tail = frames.Audio { rate: 24000, pcm: [0, 0] }
+        assert write(full)?
+        assert !write(tail)?
+        assert !stopping()
+        assert read()? == .None
+        assert write(tail)?
+        assert PlaybackLog.submitted_bytes() == 48002
+        let large = frames.Audio { rate: 24000, pcm: Vec.filled<u8>(48002, 0) }
+        interrupt()?
+        assert !(write(large) ?? false)
+        assert !pending()?
+        assert stopping()
+    }
+}

@@ -1,0 +1,70 @@
+namespace audio
+
+priv fn block(level: i64) -> frames.Audio {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..320u64 { emit(mut data, level) }
+    frames.Audio { pcm: std.bytes.Bytes.into_vec(move data) }
+}
+
+test "VAD confirms sustained speech, preserves bounded pre-roll, ends and re-arms" {
+    let v = Vad { threshold: 600, start_frames: 2, end_frames: 2, pre_frames: 2 }
+    assert v.push(block(-32768))? == .Quiet
+    assert v.push(block(100))? == .Quiet
+    assert v.push(block(200))? == .Quiet
+    assert v.push(block(300))? == .Quiet
+    assert v.push(block(-600))? == .Quiet
+    let start = v.push(block(32767))?
+    assert start is .Start(_)
+    if start is .Start(clip) {
+        assert clip.pcm.len() == 4 * 640
+        assert sample(clip.pcm, 0) == 200
+        assert sample(clip.pcm, 320) == 300
+        assert sample(clip.pcm, 640) == -600
+        assert sample(clip.pcm, 960) == 32767
+    }
+    assert v.push(block(0))? == .Speech(block(0))
+    assert v.push(block(800))? == .Speech(block(800))
+    assert v.push(block(0))? == .Speech(block(0))
+    assert v.push(block(0))? == .End(block(0))
+    assert v.push(block(0))? == .Quiet
+    assert v.push(block(-700))? == .Quiet
+    assert v.push(block(800))? is .Start(_)
+}
+
+test "VAD rejects malformed input, avoids false starts and bounds prolonged speech" {
+    let v = Vad { start_frames: 1, pre_frames: 0 }
+    assert (v.push(frames.Audio { pcm: [0, 1] }) ?? .End(block(0))) is .End(_)
+    assert v.push(block(599))? == .Quiet
+    let loud = block(1000)
+    assert v.push(loud)? == .Start(loud.clone())
+    for _ in 1..2999u64 { assert v.push(loud)? is .Speech(_) }
+    assert v.push(loud)? == .End(loud.clone())
+    let invalid = Vad { threshold: 0 }
+    assert (invalid.push(loud) ?? .Quiet) == .Quiet
+}
+
+test "resampling preserves signed values, duration and timestamps" {
+    let a = frames.Audio { pcm: [0, 128, 254, 127], rate: 8000, pts: .Some(0) }
+    let up = resample(a, 16000)?
+    assert up.pcm.len() == 8
+    assert up.pts == .Some(0)
+    assert sample(up.pcm, 0) == -32768
+    assert sample(up.pcm, 1) == -1
+    assert sample(up.pcm, 2) == 32766
+    assert sample(up.pcm, 3) == 32766
+    let mixed = frames.Audio { pcm: [0, 128, 254, 127] }
+    assert sample(resample(mixed, 8000)?.pcm, 0) == -1
+    let input = block(-2500)
+    let playback = resample(input, 24000)?
+    assert playback.pcm.len() == 960
+    assert resample(playback, 16000)? == input
+    assert resample(input, 44100)?.pcm.len() == 1764
+    assert resample(input, 48000)?.pcm.len() == 1920
+}
+
+test "resampling rejects invalid rates, odd lengths and multichannel input" {
+    let bad = frames.Audio { pcm: [] }
+    assert (resample(block(1), 0) ?? bad.clone()) == bad
+    assert (resample(frames.Audio { pcm: [1] }, 24000) ?? bad.clone()) == bad
+    assert (resample(frames.Audio { channels: 2, pcm: [0, 1] }, 24000) ?? bad.clone()) == bad
+}

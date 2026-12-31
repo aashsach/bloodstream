@@ -1,6 +1,9 @@
 namespace openai
 
 pub extern service Curl {
+    fn begin(url: [u8], auth: [u8], body: [u8], model: [u8]) -> u64 = "bloodstream_begin"
+    fn poll(id: u64, mut output: [u8], mut used: u64) -> i32 = "bloodstream_poll"
+    fn cancel(id: u64) = "bloodstream_cancel"
     fn post(url: [u8], auth: [u8], body: [u8], model: [u8], mut output: [u8], mut used: u64) -> i32 = "bloodstream_post"
 }
 
@@ -20,6 +23,7 @@ priv fn status(code: i32) fails { services.Failure } {
         429 => "rate limited",
         -28 => "provider timeout",
         -23 => "response too large",
+        -61 => "unexpected speech content type",
         _ => "provider request failed ($code)",
     }
     fail services.Failure { reason }

@@ -1,0 +1,89 @@
+namespace openai
+
+test "split transcription UTF-8 fragments, keep authoritative final text" {
+    let s = Stream { kind: .Transcription }
+    let event = "event: transcript.text.delta\r\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"hé\"}\r\n\r\n"
+    let bytes = std.bytes.of_str(event)
+    for i in 0..bytes.len() {
+        let result = accept(mut s, bytes[i..i+1])?
+        if i+1 == bytes.len() { assert result == .Delta("hé") }
+        else { assert result == .Pending }
+    }
+    assert accept(mut s, "data: {\"type\":\"transcript.text.done\",\"text\":\"Hé!\"}\n\n")? == .Done("Hé!")
+}
+
+test "a silent transcription segment ends normally" {
+    let s = Stream { kind: .Transcription }
+    assert accept(mut s, "data: {\"type\":\"transcript.text.done\",\"text\":\"\"}\n\n")? == .Done("")
+}
+
+test "coalesced streaming chat events preserve order and whitespace" {
+    let s = Stream {}
+    let data = ": ping\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\ndata: {\"choices\":[]}\n\ndata: [DONE]\n\n"
+    assert accept(mut s, data)? == .Delta("Hello")
+    assert next_event(mut s)? == .Delta(" world")
+    assert next_event(mut s)? == .Done("Hello world")
+}
+
+test "streamed speech carries an odd byte and rejects empty or truncated audio" {
+    let s = Stream { kind: .Speech }
+    assert (eof(s) ?? .Pending) == .Pending
+    assert accept(mut s, [42])? == .Pending
+    assert accept(mut s, [0, 11])? == .Audio([42, 0])
+    assert (eof(s) ?? .Pending) == .Pending
+    assert accept(mut s, [1])? == .Audio([11, 1])
+    assert eof(s)? == .Done("")
+}
+
+test "stream errors are sanitized and partial chat output cannot complete" {
+    let s = Stream {}
+    let malformed = try {
+        let _ = accept(mut s, "data: {oops}\n\n")?
+        ""
+    } catch { services.Failure { reason } => reason }
+    assert malformed == "malformed SSE payload"
+    let message = try {
+        let _ = accept(mut s, "data: {\"error\":{\"message\":\"private\"}}\n\n")?
+        ""
+    } catch { services.Failure { reason } => reason }
+    assert message == "provider stream error"
+    assert accept(mut s, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n")? == .Delta("Hi")
+    assert (eof(s) ?? .Pending) == .Pending
+    s.received = 1048576
+    let reason = try {
+        let _ = accept(mut s, "x")?
+        ""
+    } catch { services.Failure { reason } => reason }
+    assert reason == "response too large"
+}
+
+test "cancel and replace streaming requests before network dispatch" {
+    provide { Curl } {
+        let c = Config { base: "http://127.0.0.1:1", key: "dummy", stt: "gpt-transcribe" }
+        let a = Stream.new()
+        let b = Stream.new()
+        defer a.cancel()
+        defer b.cancel()
+        a.transcribe(c, frames.Audio { pcm: [0, 0] })?
+        a.chat(c, [services.Message { role: "user", content: "test" }])?
+        b.speak(c, "hello")?
+        assert a.id != 0 && b.id != 0 && a.id != b.id
+        a.cancel()
+        a.cancel()
+        assert a.poll()? == .Pending
+        assert b.id != 0
+    }
+}
+
+test "streaming transcription requires a stream-capable model" {
+    provide { Curl } {
+        let s = Stream.new()
+        defer s.cancel()
+        let c = Config { key: "dummy", stt: "whisper-1" }
+        let rejected = try {
+            s.transcribe(c, frames.Audio { pcm: [0, 0] })?
+            false
+        } catch { services.Failure { .. } => true }
+        assert rejected && s.id == 0
+    }
+}

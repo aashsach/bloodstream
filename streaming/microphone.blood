@@ -1,0 +1,54 @@
+namespace streaming
+
+/// A new speech onset invalidates the entire pending reply, including queued PCM.
+pub fn Session.listen(mut s: Session, event: audio.Event) -> bool
+    needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+    match event {
+        .Quiet => (),
+        .Start(clip) => {
+            let barge = s.turn.active
+            if barge { s.interrupt() }
+            s.append(clip)?
+            return barge
+        },
+        .Speech(clip) => s.append(clip)?,
+        .End(clip) => { s.append(clip)?; s.submit()? },
+    }
+    false
+}
+
+pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64)
+    needs { local.Duplex, openai.Curl, std.sys.Clock, std.sys.Stdio } fails { services.Failure } {
+    local.open()?
+    defer local.close()
+    defer s.reset()
+    std.sys.Stdio.eprintln("Listening. Pause to send a turn, speak to interrupt, Ctrl-C to stop. Use headphones.")
+    while !local.stopping() {
+        let input = local.read()?
+        if input is .Some(clip) {
+            let event = vad.push(clip)?
+            if event is .Start(_) && s.turn.active { local.interrupt()? }
+            if s.listen(event)? { std.sys.Stdio.eprintln("interrupted") }
+        }
+        try {
+            s.tick()?
+        } catch {
+            services.Failure { reason } => {
+                local.interrupt()?
+                s.reset()
+                vad = audio.Vad.new(vad.threshold, vad.end_frames)
+                std.sys.Stdio.eprintln("provider error: $reason")
+                if reason.contains("authentication") { fail services.Failure { reason } }
+                continue
+            },
+        }
+        if s.next() is .Some(clip) {
+            if local.write(clip)? { s.sent(clip.pcm.len()) }
+        }
+        if s.drained() && !local.pending()? {
+            std.sys.Stdio.eprintln(s.commit())
+            if limit > 0 && s.completed >= limit { break }
+        }
+        if input is .None { std.sys.Clock.sleep(std.time.Duration { ns: 3000000 }) }
+    }
+}

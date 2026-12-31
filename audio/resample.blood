@@ -1,0 +1,50 @@
+namespace audio
+
+priv fn sample(data: [u8], index: u64) -> i64 {
+    std.bytes.load_i16_le(data, index * 2).to_i64()
+}
+
+priv fn emit(mut out: std.bytes.Bytes, value: i64) {
+    let raw = if value < 0 { value + 65536 } else { value }
+    out.push_u16_le(raw.to_u16())
+}
+
+/// Mono little-endian PCM16. Use a rational sample clock to avoid floating-point drift.
+/// Upsampling interpolates between centers, downsampling averages each output interval.
+pub fn resample(clip: frames.Audio, rate: u32) -> frames.Audio fails { services.Failure } {
+    let src = clip.rate.to_u64()
+    let dst = rate.to_u64()
+    let n = clip.pcm.len() / 2
+    if clip.channels != 1 || clip.pcm.len() % 2 != 0 || n == 0 || n > src * 60 ||
+       src < 8000 || dst < 8000 || src > 48000 || dst > 48000 {
+        fail services.Failure { reason: "expected mono PCM16 between 8 and 48 kHz, up to 60 seconds" }
+    }
+    if src == dst { return clip.clone() }
+    let rounded = (n * dst + src / 2) / src
+    let count = if rounded == 0 { 1u64 } else { rounded }
+    let out = std.bytes.Bytes.with_capacity(count * 2)
+    for i in 0..count {
+        let start = i * src
+        let left = start / dst
+        if src < dst {
+            let right = if left + 1 < n { left + 1 } else { left }
+            let fraction = (start % dst).to_i64()
+            let a = sample(clip.pcm, left)
+            let b = sample(clip.pcm, right)
+            emit(mut out, a + (b - a) * fraction / dst.to_i64())
+        } else {
+            let end = if start + src > n * dst { n * dst } else { start + src }
+            let pos = start
+            let total: i64 = 0
+            while pos < end {
+                let index = pos / dst
+                let next = (index + 1) * dst
+                let stop = if next < end { next } else { end }
+                total += sample(clip.pcm, index) * (stop - pos).to_i64()
+                pos = stop
+            }
+            emit(mut out, total / (end - start).to_i64())
+        }
+    }
+    frames.Audio { pcm: std.bytes.Bytes.into_vec(move out), rate, pts: clip.pts }
+}

@@ -1,0 +1,165 @@
+namespace websocket
+
+/// Read at most one message per pump, allowing provider requests to make progress
+/// even when a client sends only a partial WebSocket frame.
+priv fn poll_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame>
+    needs { std.sys.Net } fails { std.sys.IoError, services.Failure } {
+    match http.ws_decode_frame(rx, audio.MAX_INPUT + 1024) {
+        .Incomplete => {
+            let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { return .None },
+                _ => ?,
+            }
+            if n == 0 { return .Some(http.WsFrame { fin: true, opcode: 8, payload: [] }) }
+            .None
+        },
+        .Frame { frame, consumed } => {
+            if !frame.masked || !frame.fin { fail services.Failure { reason: "expected masked, unfragmented frame" } }
+            rx.consume(consumed)
+            .Some(frame.clone())
+        },
+        _ => fail services.Failure { reason: "bad WebSocket frame" },
+    }
+}
+
+priv struct Output {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    due: u64 = 0
+    stalled_since: u64 = 0
+}
+
+priv fn Output.flush(mut out: Output, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, services.Failure } {
+    if out.bytes.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if out.stalled_since == 0 { out.stalled_since = now }
+    if now - out.stalled_since > 10000000000 { fail services.Failure { reason: "WebSocket write timeout" } }
+    let n = try { std.sys.Net.send_from(fd, out.bytes, out.offset)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return },
+        _ => ?,
+    }
+    if n > 0 { out.stalled_since = 0 }
+    out.offset += n
+    if out.offset == out.bytes.len() { out.offset = 0; out.bytes.clear() }
+}
+
+priv fn Output.queue(mut out: Output, opcode: u8, data: [u8]) fails { services.Failure } {
+    if out.bytes.len() > 65536 { fail services.Failure { reason: "WebSocket output stalled" } }
+    http.ws_encode_frame_into(mut out.bytes, true, opcode, data, .None)
+}
+
+priv fn Output.barge(mut out: Output) fails { services.Failure } {
+    // A partially written frame must finish before the interruption marker.
+    out.due = 0
+    out.queue(1, "interrupted")?
+}
+
+priv fn Output.play(mut out: Output, mut s: streaming.Session, protobuf: bool)
+    needs { std.sys.Clock, std.sys.Stdio, openai.Curl } fails { services.Failure } {
+    let now = std.sys.Clock.now()
+    if !out.bytes.is_empty() || now < out.due { return }
+    if s.next() is .Some(clip) {
+        let n = clip.pcm.len()
+        if protobuf {
+            out.queue(2, serializers.encode(serializers.Packet { frame: .Audio(clip.clone()) })?)?
+        } else { out.queue(2, clip.pcm)? }
+        s.sent(n)
+        let start = if now - out.due > 20000000 { now } else { out.due }
+        out.due = start + n * 500000000 / 24000
+    } else if s.drained() {
+        std.sys.Stdio.eprintln(s.commit())
+        out.queue(1, "turn_done")?
+    }
+}
+
+priv fn command(mut s: streaming.Session, mut out: Output, input: frames.Frame, mut vad: audio.Vad, auto: bool)
+    needs { openai.Curl, std.sys.Clock } fails { services.Failure } {
+    match input {
+        .Interrupt => {
+            s.interrupt()
+            vad = audio.Vad.new(vad.threshold, vad.end_frames)
+            out.barge()?
+        },
+        .TurnEnd => {
+            if auto { fail services.Failure { reason: "automatic mode expects 20 ms audio frames" } }
+            s.submit()?
+        },
+        .Audio(a) => {
+            let clip = audio.resample(a, 16000)?
+            if auto {
+                if s.listen(vad.push(clip)?)? { out.barge()? }
+            } else {
+                if s.turn.submitted { s.interrupt(); out.barge()? }
+                s.append(clip)?
+            }
+        },
+        _ => fail services.Failure { reason: "expected audio or control" },
+    }
+}
+
+priv fn pump(fd: std.os.Fd, config: Config, mut s: streaming.Session, mut vad: audio.Vad, auto: bool)
+    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+    fails { std.sys.IoError, services.Failure } {
+    let rx = std.bytes.Bytes.new()
+    handshake(fd, mut rx)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let out = Output {}
+    let closing = false
+    let ending = false
+    defer s.reset()
+    loop {
+        out.flush(fd)?
+        if closing {
+            if out.bytes.is_empty() { return }
+            std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+            continue
+        }
+        if poll_frame(fd, mut rx)? is .Some(wire) {
+            if wire.opcode == 8 {
+                s.reset()
+                out.queue(8, [3, 232])?
+                closing = true
+                continue
+            }
+            if wire.opcode == 9 { out.queue(10, wire.payload)?; continue }
+            if wire.opcode == 10 { continue }
+            let input = incoming(wire, config.protobuf)?
+            if input is .Cancel { s.interrupt(); ending = true }
+            else if input is .End { ending = true }
+            else if !ending {
+                try {
+                    command(mut s, mut out, input, mut vad, auto)?
+                } catch {
+                    services.Failure { reason } => out.queue(1, "error: $reason")?,
+                }
+            }
+        }
+        if ending && !s.turn.submitted {
+            out.queue(8, [3, 232])?
+            closing = true
+            continue
+        }
+        try { s.tick()? } catch {
+            services.Failure { reason } => {
+                s.reset()
+                vad = audio.Vad.new(vad.threshold, vad.end_frames)
+                out.due = 0
+                out.queue(1, "error: $reason")?
+            },
+        }
+        out.play(mut s, config.protobuf)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+    }
+}
+
+pub fn serve_stream(config: Config, mut s: streaming.Session, mut vad: audio.Vad, auto: bool)
+    needs { openai.Curl, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+    fails { std.sys.IoError, services.Failure } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: config.port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener)?
+    std.sys.Stdio.write_out("Listening on ws://127.0.0.1:${std.sys.Net.local_port(listener)?}\n")?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move fd)?
+    pump(fd, config, mut s, mut vad, auto)?
+}

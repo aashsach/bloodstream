@@ -3,7 +3,13 @@ Package {
     version: "0.1.0"
     entry: "bloodstream.main"
     ffi: Ffi {
-        symbols: ["bloodstream_post", "bloodstream_record", "bloodstream_play"]
+        symbols: [
+            "bloodstream_post", "bloodstream_begin", "bloodstream_poll", "bloodstream_cancel",
+            "bloodstream_record", "bloodstream_play",
+            "bloodstream_duplex_open", "bloodstream_duplex_read", "bloodstream_duplex_write",
+            "bloodstream_duplex_pending", "bloodstream_duplex_interrupt", "bloodstream_duplex_close",
+            "bloodstream_duplex_stopping"
+        ]
         common: Link { c_sources: ["services/openai/post.c", "transports/local/device.c"], libs: ["curl"] }
         macos: Link { frameworks: ["AudioToolbox"] }
     }

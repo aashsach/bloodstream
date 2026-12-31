@@ -1,0 +1,71 @@
+namespace streaming
+
+test "split spoken phrases at punctuation or UTF-8 boundaries" {
+    assert phrase_end("Hi. Then", 0, false) == 3
+    assert phrase_end("Hi. Then", 3, false) == 3
+    assert phrase_end("Hi. Then", 3, true) == 8
+    assert phrase_end("2.5 meters?", 0, false) == 11
+    let long = ""
+    for _ in 0..130u64 { long.push("🌊") }
+    let end = phrase_end(long, 0, false)
+    assert end > 0 && end <= 320 && long.is_char_boundary(end)
+}
+
+priv fn fixture(mut input: Vec<frames.Audio>, level: u8, count: u64) {
+    for _ in 0..count { input.push(frames.Audio { pcm: Vec.filled<u8>(640, level) }) }
+}
+
+test "continuous microphone routes two VAD turns and remembers both" {
+    let input: Vec<frames.Audio> = []
+    for _ in 0..2u64 {
+        fixture(mut input, 8, 10)
+        fixture(mut input, 0, 56)
+    }
+    provide { std.sys.Host, openai.Curl, local.Simulated(input) } {
+        let s = Session { config: openai.Config { key: "" }, scripted: true }
+        let vad = audio.Vad.new(600, 25)
+        microphone(mut s, mut vad, 2)?
+        assert s.completed == 2 && s.history.len() == 4
+        assert s.interrupted == 0
+        assert local.PlaybackLog.submitted_bytes() == 23040
+    }
+}
+
+test "speech onset cuts off a queued answer and rolls back the interrupted exchange" {
+    let input: Vec<frames.Audio> = []
+    fixture(mut input, 8, 10)
+    fixture(mut input, 0, 31)
+    fixture(mut input, 8, 10)
+    fixture(mut input, 0, 56)
+    provide { std.sys.Host, openai.Curl, local.Simulated(input) } {
+        let s = Session { config: openai.Config { key: "" }, scripted: true }
+        let vad = audio.Vad.new(600, 25)
+        microphone(mut s, mut vad, 0)?
+        assert s.completed == 1 && s.history.len() == 2
+        assert s.interrupted == 1
+        assert local.PlaybackLog.submitted_bytes() > 11520
+    }
+}
+
+test "split recognition at a quiet frame with a bounded tail" {
+    let data = Vec.filled<u8>(160000, 8)
+    assert boundary(data) == 128000
+    for i in 102400..103040u64 { data[i] = 0 }
+    assert boundary(data) == 103040
+}
+
+test "long conversations retain twelve completed pairs and discard partial replies" {
+    provide { openai.Curl, std.sys.Clock.Fixed } {
+        let s = Session { config: openai.Config { key: "" }, scripted: true }
+        for i in 0..15u64 {
+            s.turn = Turn { active: true, finished: true, transcript: "turn $i", answer: "okay" }
+            let _report = s.commit()
+        }
+        assert s.history.len() == 24
+        assert s.history[0].content == "turn 3"
+        s.turn = Turn { active: true, transcript: "unfinished", answer: "partial" }
+        s.interrupt()
+        assert s.history.len() == 24 && s.history[22].content == "turn 14"
+        assert s.turn.answer.is_empty() && s.interrupted == 1
+    }
+}

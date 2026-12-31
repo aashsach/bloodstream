@@ -1,0 +1,67 @@
+namespace audio
+
+/// Start carries buffered pre-roll and onset frames. Each subsequent event adds
+/// only new audio, including the final quiet frame that ends the turn.
+@derive(Eq, Show)
+pub enum Event {
+    Quiet, Start(frames.Audio), Speech(frames.Audio), End(frames.Audio)
+}
+
+/// Input is 20 ms of mono 16 kHz PCM16 per push. Threshold is RMS amplitude.
+/// A full minute of continuous input (including pre-roll) forces an end event.
+pub struct Vad {
+    threshold: u64 = 600
+    start_frames: u64 = 3
+    end_frames: u64 = 25
+    pre_frames: u64 = 10
+    priv pre: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv loud: u64 = 0
+    priv quiet: u64 = 0
+    priv active: u64 = 0
+}
+
+priv fn speech(data: [u8], threshold: u64) -> bool {
+    let sum: u64 = 0
+    for i in 0..320u64 {
+        let x = std.bytes.load_i16_le(data, 2 * i).to_i64()
+        sum += (x * x).to_u64()
+    }
+    sum >= threshold * threshold * 320
+}
+
+pub fn Vad.push(mut v: Vad, clip: frames.Audio) -> Event fails { services.Failure } {
+    if clip.rate != 16000 || clip.channels != 1 || clip.pcm.len() != 640 {
+        fail services.Failure { reason: "VAD requires a 20 ms frame at 16 kHz mono PCM16" }
+    }
+    if v.threshold == 0 || v.threshold > 32768 || v.start_frames == 0 ||
+       v.start_frames > 100 || v.end_frames == 0 || v.end_frames > 500 || v.pre_frames > 100 {
+        fail services.Failure { reason: "invalid VAD settings" }
+    }
+    let voiced = speech(clip.pcm, v.threshold)
+    if v.active == 0 {
+        v.loud = if voiced { v.loud + 1 } else { 0u64 }
+        v.pre.push_bytes(clip.pcm)
+        let keep = (v.pre_frames + v.loud) * 640
+        if v.pre.len() > keep {
+            let extra = v.pre.len() - keep
+            v.pre.consume(extra)
+        }
+        if v.loud < v.start_frames { return .Quiet }
+        v.active = v.pre.len() / 640
+        v.loud = 0
+        let data = std.mem.take(mut v.pre)
+        return .Start(frames.Audio { pcm: std.bytes.Bytes.into_vec(move data) })
+    }
+    v.active += 1
+    v.quiet = if voiced { 0u64 } else { v.quiet + 1 }
+    if v.quiet >= v.end_frames || v.active >= 3000 {
+        v.active = 0
+        v.quiet = 0
+        return .End(clip.clone())
+    }
+    .Speech(clip.clone())
+}
+
+pub fn Vad.new(threshold: u64, end_frames: u64) -> Vad {
+    Vad { threshold, end_frames }
+}

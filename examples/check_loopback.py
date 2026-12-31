@@ -96,6 +96,21 @@ with server("mock") as client:
     closed(client)
 
 
+with server("stream-mock", "--protobuf", "--vad") as client:
+    # VAD runs at 16 kHz. Send tagged 48 kHz input in exact 20 ms blocks.
+    for level in [b"\x00\x10"] * 5 + [b"\0\0"] * 25:
+        frame = Frame()
+        frame.audio.audio = level * 960
+        frame.audio.sample_rate = 48000
+        frame.audio.num_channels = 1
+        client.send(frame.SerializeToString())
+    for _ in range(12):
+        clip = Frame.FromString(client.recv(timeout=2)).audio
+        assert clip.sample_rate == 24000 and clip.num_channels == 1
+        assert len(clip.audio) == 960
+    assert client.recv(timeout=2) == "turn_done"
+
+
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.headers["Authorization"] == "Bearer test"

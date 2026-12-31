@@ -1,6 +1,13 @@
 namespace local
 
 pub extern service Hardware {
+    fn duplex_open() -> i32 = "bloodstream_duplex_open"
+    fn duplex_read(mut data: [u8]) -> i32 = "bloodstream_duplex_read"
+    fn duplex_write(data: [u8]) -> i32 = "bloodstream_duplex_write"
+    fn duplex_pending() -> i32 = "bloodstream_duplex_pending"
+    fn duplex_interrupt() -> i32 = "bloodstream_duplex_interrupt"
+    fn duplex_stopping() -> i32 = "bloodstream_duplex_stopping"
+    fn duplex_close() = "bloodstream_duplex_close"
     fn record(mut data: [u8]) -> i32 = "bloodstream_record"
     fn play(data: [u8], rate: u32) -> i32 = "bloodstream_play"
 }
