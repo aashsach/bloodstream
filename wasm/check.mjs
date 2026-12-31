@@ -47,18 +47,66 @@ function check(bytes) {
   expect(e.vad_drop(b) && e.vad_drop(c), "release remaining streams");
   e.blood_free(output, 640);
   e.blood_free(input, 1920);
+
+  const p = e.blood_alloc(11520, 16) >>> 0;
+  const first = e.agent_new();
+  const second = e.agent_new();
+  expect(p && first && second && first !== second, "agent allocation");
+  function begin(h, text) {
+    const data = new TextEncoder().encode(text);
+    new Uint8Array(e.memory.buffer, p, data.length).set(data);
+    return e.agent_begin(h, p, data.length);
+  }
+  function turn(h, text) {
+    const g = begin(h, text);
+    expect(g, "begin " + text);
+    expect(e.agent_step(h, g, p, 255) === -2, "short response buffer");
+    for (let i = 0; i < 10; i++) {
+      const n = e.agent_step(h, g, p, 256);
+      expect(n >= 0, "step " + text);
+      if (!n) continue;
+      const result = JSON.parse(new TextDecoder().decode(new Uint8Array(e.memory.buffer, p, n)));
+      expect(e.agent_step(h, g, p, 256) === -1, "duplicate completion");
+      expect(e.agent_audio(h, p, 639) === -2, "short speech buffer");
+      expect(e.agent_audio(h, p, 11520) === 11520, "synthesized PCM");
+      const pcm = new Int16Array(e.memory.buffer, p, 5760);
+      expect(pcm[12] === 1536 && pcm[36] === -1536, "mock pipeline waveform");
+      return result;
+    }
+    throw new Error("agent stalled");
+  }
+  new Uint8Array(e.memory.buffer, p, 1)[0] = 255;
+  expect(!e.agent_begin(first, p, 1) && !begin(first, "  "), "invalid transcript");
+  expect(!e.vad_drop(first), "handle type mismatch");
+  const old = begin(first, "morning");
+  expect(old && !begin(first, "afternoon"), "one active turn");
+  expect(e.agent_step(first, old, p, 256) === 0, "tool requested");
+  expect(e.agent_step(first, old, p, 256) === 0, "tool resolved");
+  expect(e.agent_interrupt(first, old) && !e.agent_interrupt(first, old), "interrupt");
+  expect(turn(first, "yes").node === "choose", "interrupted selection rolled back");
+  expect(e.agent_step(first, old, p, 256) === -1, "reject stale completion");
+  expect(turn(first, "morning").node === "confirm", "offer");
+  expect(turn(second, "afternoon").node === "confirm", "second offer");
+  expect(turn(first, "actually afternoon").reply === "Confirm the afternoon appointment?", "correction");
+  const confirmed = turn(first, "yes");
+  expect(confirmed.finished && confirmed.reply === "Afternoon appointment booked.", "commit");
+  expect(!begin(first, "no"), "terminal state");
+  expect(turn(second, "no").node === "cancelled", "independent cancellation");
+  expect(e.agent_drop(first) && e.agent_drop(second), "release agents");
+  expect(!e.agent_drop(first) && !begin(first, "morning"), "stale agent");
+  e.blood_free(p, 11520);
 }
 
 const bytes = await readFile(new URL("./bloodstream.wasm", import.meta.url));
 check(bytes);
-console.log("Wasm audio checks passed in Node (" + bytes.length + " bytes)");
+console.log("Wasm audio and agent checks passed in Node (" + bytes.length + " bytes)");
 if (process.argv.includes("--chromium")) {
   const require = createRequire(new URL("../bridges/interop/package.json", import.meta.url));
   const browser = await require("playwright").chromium.launch();
   try {
     const page = await browser.newPage();
     await page.evaluate(check, Array.from(bytes));
-    console.log("Wasm audio checks passed in Chromium");
+    console.log("Wasm audio and agent checks passed in Chromium");
   } finally {
     await browser.close();
   }

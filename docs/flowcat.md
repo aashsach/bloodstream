@@ -1,6 +1,8 @@
 # Bloodstream, Flowcat and Pipecat on loopback
 
-[Raw samples](../benchmarks/three-way.json) · [Rust adapter](../benchmarks/flowcat/src/main.rs) · [Driver](../benchmarks/compare.py) · [Earlier two-engine run](benchmarks.md)
+[Current three-engine results](benchmarks.md#v04-three-engine-results) · [Original samples](../benchmarks/three-way.json) · [Rust adapter](../benchmarks/flowcat/src/main.rs) · [Driver](../benchmarks/compare.py)
+
+## Original buffered comparison
 
 **Bloodstream and Flowcat were close on this workload.** Across 450 warmed mock turns, both delivered the first PCM chunk in under 0.4 ms at the median. With four sessions the gap was 9 microseconds. The ranking flipped between trials at both concurrency levels. Treat this as a comparison of these particular pipelines on one Mac, not a ranking of languages or voice quality.
 

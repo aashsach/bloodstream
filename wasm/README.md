@@ -1,6 +1,6 @@
-# WebAssembly audio
+# WebAssembly audio and agents
 
-Run Bloodstream’s [energy detector](../core/audio/vad.blood) and [resampler](../core/audio/resample.blood) in a browser or Node. The module has no host imports. Your host supplies PCM audio and handles device access, playback and networking. Keep provider credentials on the server.
+Run Bloodstream’s [energy detector](../core/audio/vad.blood) and [resampler](../core/audio/resample.blood), or the [scripted agent](src/agent.blood) in a browser or Node. The module has no host imports. Your host supplies PCM audio and handles device access, playback and networking. Keep provider credentials on the server.
 
 ## Build and verify
 
@@ -20,6 +20,21 @@ npm ci --prefix bridges/interop --ignore-scripts
 bridges/interop/node_modules/.bin/playwright install chromium --only-shell
 node wasm/check.mjs --chromium
 ```
+
+## Offline agent
+
+In the [mock playground](../docs/transports.md#browser-playground), open **Try a booking flow**. The module shares the native [booking graph and handlers](../core/booking/booking.blood), [Flow Manager](../core/flows/manager.blood), [agent runtime](../core/runtime/agent.blood) and [pipeline](../core/pipeline/pipeline.blood). The host supplies text. The scripted model and tools run inside Wasm. A successful turn generates a mock 240 ms tone and commits the flow. The playground displays the answer without playing that tone. No network, microphone or calendar access is needed after loading.
+
+| Export | Behavior |
+| --- | --- |
+| `agent_new()` | Creates an isolated booking session and returns a nonzero BigInt handle, or `0n` on failure. |
+| `agent_begin(handle, ptr, bytes)` | Starts a turn from up to 4,096 UTF-8 bytes. Returns a BigInt generation or `0n` for invalid input, a busy session or a finished flow. |
+| `agent_step(handle, generation, outPtr, capacity)` | Runs one model, tool or speech task. Pass at least 256 output bytes. Zero means step again. A positive count gives the UTF-8 JSON byte length with fields `node`, `reply` and `finished`. Returns −1 for a failed or stale turn and −2 for a short buffer. |
+| `agent_interrupt(handle, generation)` | Cancels the active turn before commit and discards its draft. Returns 1 on success or 0 for an inactive generation. |
+| `agent_audio(handle, outPtr, capacity)` | Copies the most recent tone until the next accepted turn. Returns 11,520 bytes of 24 kHz mono PCM16LE, 0 if absent, −1 for an invalid handle or −2 for insufficient capacity. |
+| `agent_drop(handle)` | Releases the session, including any pending turn. Returns 1 on success or 0 for an invalid handle. |
+
+Keep handles and generations paired within a module instance. The host can yield between steps or interrupt a pending turn. See [the JavaScript example](../bridges/booking.js) and [the interruption tests](check.mjs). The current exports implement the booking example only. Custom graphs, provider networking and real speech recognition and synthesis require separate adapters.
 
 ## Browser example
 

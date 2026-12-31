@@ -74,19 +74,19 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
             try {
                 if mode == "flow-demo" {
                     provide { booking.Script } {
-                        if args.len() == 1 { booking.conversation(["morning", "yes"])? }
-                        else { booking.conversation(args[1..args.len()])? }
+                        if args.len() == 1 { booking_cli.conversation(["morning", "yes"])? }
+                        else { booking_cli.conversation(args[1..args.len()])? }
                     }
                 } else {
                     let c = provider(false, mode == "local-flow")?
                     provide { std.tasks.PoolTasks, http.Client.Reactor(buffered), openai.FlowChat(c.clone()) } {
                         if mode == "local-flow" {
                             provide { openai.Speech(c.clone()), openai.Voice(c.clone()), local.Hardware, local.DefaultDevice } {
-                                booking.microphone()?
+                                booking_cli.microphone()?
                             }
                         } else {
                             if args.len() == 1 { fail services.Failure { reason: "provide one argument per turn" } }
-                            booking.conversation(args[1..args.len()])?
+                            booking_cli.conversation(args[1..args.len()])?
                         }
                     }
                 }
@@ -96,6 +96,16 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     fail services.Failure { reason }
                 },
                 _ => ?,
+            }
+        } else if mode == "local-audio-check" {
+            provide { local.Hardware, local.AudioQueue } {
+                let report = try { local.check_audio()? } catch {
+                    services.Failure { reason } => {
+                        std.sys.Stdio.eprintln(reason)
+                        fail services.Failure { reason }
+                    },
+                }
+                std.sys.Stdio.write_out("$report\n")?
             }
         } else if mode == "local-realtime" || mode == "local-transcribe" {
             if args.contains("--half-duplex") && args.contains("--headphones") {
@@ -171,7 +181,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     }
                 }
                 else if mode == "echo" || mode == "mock" { websocket.serve(config)? }
-                else { fail services.Failure { reason: "usage: bloodstream [demo|flow-demo|flow-openai|local-flow|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--booking] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
+                else { fail services.Failure { reason: "usage: bloodstream [demo|flow-demo|flow-openai|local-flow|local-audio-check|local-realtime|local-transcribe|local|local-echo|local-mock|local-openai|echo|mock|openai|stream-mock|stream-openai] [--booking] [--protobuf] [--vad] [--silero] [--serve] [--bind-all]" } }
             }
         }
     }

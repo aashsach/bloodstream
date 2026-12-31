@@ -25,6 +25,7 @@ from .rtvi import RTVI
 
 CONNECT_TIMEOUT = 30
 SIGNAL_TIMEOUT = 10
+WASM = Path(__file__).resolve().parents[1] / "wasm" / "bloodstream.wasm"
 
 
 async def microphone(track, rtvi=None):
@@ -305,11 +306,25 @@ def create_app(backend, *, max_peers=16, mode="external", realtime=None):
             },
         )
 
+    def asset(path, content_type):
+        async def serve(request):
+            return web.FileResponse(
+                path,
+                headers={"Content-Type": content_type, "Cache-Control": "no-store"},
+            )
+
+        return serve
+
     async def shutdown(_):
         await asyncio.gather(*(call.close() for call in calls.values()))
 
     app = web.Application(client_max_size=65536, middlewares=[local_only])
     app.router.add_get("/", page)
+    app.router.add_get("/bloodstream.wasm", asset(WASM, "application/wasm"))
+    for script in ("voice-monitor.js", "booking.js"):
+        app.router.add_get(
+            "/" + script, asset(Path(__file__).with_name(script), "text/javascript")
+        )
     if realtime is not None:
         realtime.install(app)
         return app

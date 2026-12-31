@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from itertools import product
 from unittest.mock import AsyncMock
 
 import compare
@@ -68,13 +69,29 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             await compare.exchange(ws, "bad", (), compare.STREAM_EXPECTED)
 
     def test_published_samples(self):
-        report = json.loads((compare.HERE / "phase8.json").read_text())
-        self.assertEqual(list(compare.summarize(report["samples"])), report["summary"])
-        self.assertEqual(len(report["traces"]), 10)
-        self.assertEqual(sum(row["turns"] for row in report["summary"]), 450)
-        for row in report["samples"]:
-            times = zip(row["ttfa_ms"], row["turn_done_ms"], strict=True)
-            self.assertTrue(all(0 < first <= done for first, done in times))
+        configurations = list(product(("bloodstream", "flowcat", "pipecat"), (1, 4)))
+        for name, traces in (
+            ("phase8", 10),
+            ("event-buffered", 10),
+            ("event-streaming", 3),
+            ("native-buffered", 10),
+            ("native-streaming", 3),
+        ):
+            with self.subTest(name=name):
+                report = json.loads((compare.HERE / f"{name}.json").read_text())
+                samples = report["samples"]
+                self.assertEqual(list(compare.summarize(samples)), report["summary"])
+                self.assertEqual(len(report["traces"]), traces)
+                self.assertCountEqual(
+                    [(row["engine"], row["sessions"]) for row in samples],
+                    configurations * 3,
+                )
+                for row in samples:
+                    self.assertEqual(len(row["ttfa_ms"]), 10 * row["sessions"])
+                    times = zip(row["ttfa_ms"], row["turn_done_ms"], strict=True)
+                    self.assertTrue(all(0 < first <= done for first, done in times))
+                    self.assertGreater(row["server_cpu_ms_per_turn"], 0)
+                    self.assertGreater(row["server_rss_mib"], 0)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ Only synthetic audio and the local stream-mock backend are used.
 
 import asyncio
 import os
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -52,6 +53,8 @@ navigator.mediaDevices.getUserMedia = async ({audio}) => {
 @unittest.skipUnless(async_playwright, "Requires Playwright and Chromium")
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # aioice caches its mDNS lock by thread. Each isolated test uses a new loop.
+        self.enterContext(patch("aioice.ice._mdns", threading.local()))
         self.enterContext(patch.dict(os.environ, {"BLOODSTREAM_TOKEN": "fixture"}))
         proc = await asyncio.create_subprocess_exec(
             os.getenv("BLOODSTREAM_BIN", ROOT / "bloodstream"),
@@ -87,6 +90,82 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def button(self, name):
         await self.page.get_by_role("button", name=name, exact=True).click()
+
+    @unittest.skipUnless(
+        (ROOT / "wasm/bloodstream.wasm").is_file(), "Run sh wasm/build.sh"
+    )
+    async def test_wasm_booking_runs_offline_without_microphone(self):
+        page = self.page
+        await page.locator("#booking summary").click()
+        await page.context.set_offline(True)
+        field = page.get_by_label("Booking reply")
+        for text, reply in [
+            ("morning", "Confirm the morning appointment?"),
+            ("actually afternoon", "Confirm the afternoon appointment?"),
+            ("yes", "Afternoon appointment booked."),
+        ]:
+            await field.fill(text)
+            await self.button("Send")
+            await page.get_by_text(reply, exact=True).wait_for()
+        self.assertTrue(await field.is_hidden())
+        await self.button("Start over")
+        await field.fill("yes")
+        await self.button("Send")
+        self.assertEqual(await page.locator("#booking-reply").inner_text(), "Morning or afternoon?")
+        self.assertTrue(await page.evaluate("window.requested === undefined"))
+        self.assertFalse(self.errors)
+
+    @unittest.skipUnless(
+        (ROOT / "wasm/bloodstream.wasm").is_file(), "Run sh wasm/build.sh"
+    )
+    async def test_local_wasm_onset_release_and_reconnect(self):
+        page = self.page
+
+        async def state(name):
+            await page.locator(f'#local[data-state="{name}"]').wait_for()
+
+        await state("Ready")
+        await self.button("Start call")
+        await page.get_by_text("Connected", exact=True).wait_for()
+        await state("Quiet")
+        self.assertIn("→ 16 kHz", await page.locator("#rate").inner_text())
+        # Stop server-side events from driving the page. Local detection must
+        # continue to work from microphone samples alone.
+        await page.evaluate("session.channel.onmessage = null")
+        await page.evaluate("tone.gain.value = .35")
+        await state("Speech")
+        await self.button("Mute")
+        await state("Muted")
+        await self.button("Unmute")
+        await state("Speech")
+        await page.evaluate("tone.gain.value = 0")
+        await state("Quiet")
+        await page.evaluate("window.oldSession = session")
+        await self.button("Hang up")
+        await state("Ready")
+        await page.wait_for_function(
+            "oldSession.context.state === 'closed' && oldSession.detector === null"
+        )
+        await self.button("Start call")
+        await page.get_by_text("Connected", exact=True).wait_for()
+        await state("Quiet")
+        await self.button("Hang up")
+        await state("Ready")
+        self.assertFalse(self.errors)
+
+    async def test_missing_wasm_preserves_webrtc(self):
+        page = self.page
+        await page.route("**/bloodstream.wasm", lambda route: route.fulfill(status=404))
+        await page.reload()
+        await page.locator('#local[data-state="Unavailable"]').wait_for()
+        await self.button("Start call")
+        await page.get_by_text("Connected", exact=True).wait_for()
+        await page.evaluate("tone.gain.value = .35")
+        await page.get_by_text("Speech detected").wait_for()
+        await page.evaluate("tone.gain.value = 0")
+        await page.get_by_text("Hello from Bloodstream.", exact=True).wait_for()
+        await self.button("Hang up")
+        self.assertFalse(self.errors)
 
     async def test_audio_controls_and_reconnect(self):
         page = self.page

@@ -12,6 +12,10 @@ Run this from the repo root with Blood, a C toolchain and uv installed. The laun
 uv run --project bridges --locked --extra webrtc python -m bridges playground
 ```
 
+To enable the Wasm features, run `sh wasm/build.sh` first or extract the [Wasm artifact](../wasm/) into `wasm/`. Refresh the page after a rebuild. The **Local speech** indicator uses a separate microphone branch. An AudioWorklet resamples 20 ms frames to 16 kHz and uses the Blood energy detector. The indicator does not control the server's turn detection. Without the module, WebRTC calls still work.
+
+In mock mode, expand **Try a booking flow** to run the scripted agent in a separate Wasm instance. Enter `morning`, then `actually afternoon`, then `yes`. The demo accepts typed turns without a microphone or a WebRTC connection. **Start over** releases the previous session.
+
 The launcher starts a private, token-protected `stream-mock --serve --vad` process on an ephemeral port. The page opens at <http://127.0.0.1:8090/>. Use `--no-open` to skip opening a tab or `--port 8091` to change the HTTP port. Use headphones, choose **Start call** and grant microphone permission. Speak for a moment and pause for half a second. The mock transcript and reply are scripted. The audio input, speech detection and playback are real.
 
 **Mute** disables the local microphone track. **Interrupt** cancels pending work and clears the playback queue. Speaking over a reply also interrupts it. **Hang up** stops capture and closes the peer. Ctrl-C ends the bridge and native process. Browser echo cancellation, noise suppression and automatic gain are requested when you start the next call. Support depends on your device.

@@ -12,6 +12,10 @@ OPENAI_REALTIME_VAD=semantic_vad ./bloodstream local-realtime
 
 Ctrl-C stops capture. `BLOODSTREAM_MAX_TURNS` defaults to zero, which leaves the session running. A turn counts after playback drains or after a final transcript. Interrupted playback does not count.
 
+## Offline device check
+
+Run `./bloodstream local-audio-check` on macOS with microphone permission. This uses the same duplex device as Realtime, with an AudioQueue fallback if VoiceProcessingIO is unavailable. It captures 60 frames in memory, plays one 240 ms tone and reports the device path, input rate, peak PCM magnitude and number of playback bytes drained. No audio is saved or sent. The check detects a silent input or stalled queue. It cannot establish audible volume, echo suppression or successful barge-in during a live conversation.
+
 ## Speech to speech
 
 `local-realtime` uses one [OpenAI WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) for microphone input and speaker output. It sends 20 ms frames of mono PCM16 at 24 kHz and streams 24 kHz PCM back to the speakers. The defaults are `OPENAI_REALTIME_MODEL=gpt-realtime-2.1`, `OPENAI_REALTIME_VOICE=marin` and `OPENAI_REALTIME_VAD=server_vad`. To let the model estimate whether you finished speaking, choose [semantic VAD](https://developers.openai.com/api/docs/guides/realtime-vad) as in the second command.

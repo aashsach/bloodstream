@@ -35,7 +35,7 @@ The native default is loopback. `--bind-all` listens on all IPv4 interfaces and 
 
 ## Releases
 
-The [workflow](../.github/workflows/build.yml) builds Linux x86-64, Linux ARM64 and macOS ARM64 archives plus the [standalone WebAssembly audio module](../wasm/). Pull requests and pushes to main run tests and upload workflow artifacts. A pushed `v*` tag also creates a GitHub release after all build jobs pass. Verify a downloaded archive with its matching checksum file in the same directory. For the Wasm module, run `shasum -a 256 -c bloodstream.wasm.sha256`.
+The [workflow](../.github/workflows/build.yml) builds Linux x86-64, Linux ARM64 and macOS ARM64 archives plus the [standalone WebAssembly module](../wasm/). Pull requests and pushes to main run tests and upload workflow artifacts. A pushed `v*` tag also creates a GitHub release after all build jobs pass. Verify a downloaded archive with its matching checksum file in the same directory. For the Wasm module, run `shasum -a 256 -c bloodstream.wasm.sha256`.
 
 ```sh
 shasum -a 256 -c bloodstream-linux-arm64.sha256

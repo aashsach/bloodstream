@@ -1,0 +1,140 @@
+namespace voicewasm
+
+// The host owns scheduling. Each step executes at most one model, tool or
+// speech task, so a browser can cancel between tasks without a worker thread.
+priv enum Work { Model, Tool(flows.Invocation), Speech(str) }
+priv struct Turn {
+    text: str
+    pending: flows.Pending
+    task: runtime.Ticket
+    work: Work
+}
+priv struct Session {
+    life: runtime.Agent
+    flow: flows.Manager
+    turn: Option<Turn> = .None
+    audio: Vec<u8> = []
+}
+
+@derive(std.Json)
+priv struct Response { node: str, reply: str, finished: bool }
+
+@export("agent_new")
+pub fn agent_new() -> u64 {
+    provide { booking.Handlers } {
+        let flow = flows.start(booking.graph()) ?? { return 0 }
+        match std.hot.try_box_new(Session { life: runtime.Agent.new(), flow }) {
+            .Ok(handle) => handle
+            .Err(_) => 0
+        }
+    }
+}
+
+@export("agent_begin")
+pub fn agent_begin(handle: u64, transcript: [u8]) -> u64 {
+    if transcript.len() > 4096 { return 0 }
+    let text = std.text.from_utf8_slice(transcript) ?? { return 0 }
+    std.hot.try_with_box_mut<Session, u64>(handle, |mut s| {
+        let pending = flows.begin(s.flow, text) ?? { return 0 }
+        let generation = s.life.begin() ?? { return 0 }
+        let task = s.life.schedule(.Model) ?? { s.life.interrupt(); return 0 }
+        s.audio = []
+        s.turn = .Some(Turn { text: text.clone(), pending, task, work: .Model })
+        generation
+    }) ?? 0
+}
+
+// The transcript comes from the host. Feed the scripted flow result through
+// the same downstream model and synthesis stages as the native mock pipeline.
+priv fn render(input: str, reply: str) -> Vec<u8> fails { services.Failure } {
+    provide { mock.Speech(""), mock.Chat(reply.clone()), mock.Voice(mock.beep()) } {
+        let p = pipeline.voice()
+        let _start = p.process(.Start, .Downstream)
+        let output = p.process(.Transcript { text: input.clone() }, .Downstream)
+        let _end = p.process(.End, .Downstream)
+        if output is .Audio(clip) { return clip.pcm.clone() }
+        fail services.Failure { reason: "speech pipeline failed" }
+    }
+}
+
+priv fn advance(mut s: Session) -> str needs { flows.Model, flows.Handlers } fails { services.Failure } {
+    let .Some(t) = std.mem.replace(mut s.turn, .None) else {
+        fail services.Failure { reason: "missing turn" }
+    }
+    if !s.life.complete(t.task) { fail services.Failure { reason: "stale task" } }
+    match t.work {
+        .Model => {
+            let reply = flows.Model.complete(t.pending.request(s.flow)?)?
+            if reply is .Invoke(call) {
+                let job = t.pending.dispatch(s.flow, call)?
+                t.work = .Tool(job)
+                t.task = s.life.schedule(.Tool)?
+            } else {
+                let .Some(answer) = t.pending.resume(s.flow, reply)? else {
+                    fail services.Failure { reason: "missing reply" }
+                }
+                t.work = .Speech(answer.clone())
+                t.task = s.life.schedule(.Speech)?
+            }
+        },
+        .Tool(job) => {
+            let result = flows.Handlers.invoke(job.node, job.call, job.state)?
+            t.pending.resolve_tool(s.flow, job.call.id, move result)?
+            t.work = .Model
+            t.task = s.life.schedule(.Model)?
+        },
+        .Speech(answer) => {
+            let pcm = render(t.text, answer)?
+            let response = answer.clone()
+            s.flow.commit(move t.pending)?
+            s.audio = move pcm
+            s.life.finish()
+            if s.flow.finished() { s.life.close() }
+            return std.json.encode(Response { node: s.flow.node(), reply: response, finished: s.flow.finished() })
+        },
+    }
+    s.turn = .Some(move t)
+    ""
+}
+
+@export("agent_step")
+pub fn agent_step(handle: u64, generation: u64, mut out: [u8]) -> i32 {
+    // The scripted response has only fixed phrases. Reserve space before
+    // advancing, so a short output buffer cannot commit a hidden transition.
+    if out.len() < 256 { return -2 }
+    provide { booking.Script, booking.Handlers } {
+        let response = std.hot.try_with_box_mut<Session, Option<str>>(handle, |mut s| {
+            if !s.life.current(generation) { return .None }
+            let result = advance(mut s) ?? { s.life.interrupt(); return .None }
+            .Some(result)
+        }) ?? .None
+        let .Some(json) = response else { return -1 }
+        if json.len() > out.len() { return -2 }
+        for i in 0..json.len() { out[i] = json.byte(i) }
+        json.len().to_i32()
+    }
+}
+
+@export("agent_audio")
+pub fn agent_audio(handle: u64, mut out: [u8]) -> i32 {
+    std.hot.try_with_box<Session, i32>(handle, |s| {
+        if out.len() < s.audio.len() { return -2 }
+        for i in 0..s.audio.len() { out[i] = s.audio[i] }
+        s.audio.len().to_i32()
+    }) ?? -1
+}
+
+@export("agent_interrupt")
+pub fn agent_interrupt(handle: u64, generation: u64) -> bool {
+    std.hot.try_with_box_mut<Session, bool>(handle, |mut s| {
+        if !s.life.current(generation) { return false }
+        s.life.interrupt()
+        s.turn = .None
+        true
+    }) ?? false
+}
+
+@export("agent_drop")
+pub fn agent_drop(handle: u64) -> bool {
+    std.hot.try_box_drop<Session>(handle)
+}

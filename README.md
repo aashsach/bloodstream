@@ -34,7 +34,7 @@ assistant: Hello from Bloodstream
 
 Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known audio buffer, so you can check the entire path down to the last sample.
 
-For browser or Node audio processing, run `sh wasm/build.sh` to build [the standalone WebAssembly module](wasm/). It resamples PCM and detects speech locally. The server and provider connections still run natively.
+For browser or Node audio processing, run `sh wasm/build.sh` to build [the standalone WebAssembly module](wasm/). It resamples PCM, detects speech and runs a scripted booking agent locally. The WebRTC call and live provider connections have separate transports.
 
 ### Conversation flows
 
@@ -67,6 +67,8 @@ With [uv](https://docs.astral.sh/uv/) installed, launch the local WebRTC server 
 uv run --project bridges --locked --extra webrtc python -m bridges playground
 ```
 
+For local speech detection and an offline booking demo, run `sh wasm/build.sh` before launching or put the [prebuilt module](wasm/) at `wasm/bloodstream.wasm`. Open **Try a booking flow**, type `morning`, then `actually afternoon`, then `yes`. This demo runs in the browser without a call or calendar access.
+
 Choose **Start call**, allow microphone access, speak and pause. The mock server detects speech and plays a short tone. Its transcript is scripted. Watch the waveforms and turn timings, mute the mic or interrupt playback. **Hang up** releases the microphone. Stop the server with Ctrl-C.
 
 [![The local voice playground showing a scripted conversation and turn timings](docs/assets/playground.png)](docs/transports.md#browser-playground)
@@ -80,6 +82,8 @@ uv run --project bridges --locked --extra webrtc python -m bridges playground --
 Use [`--live`](docs/transports.md#browser-playground) instead to combine recognition, chat and synthesis providers. Both live modes can incur charges.
 
 ### Hear it on your Mac
+
+Run `./bloodstream local-audio-check` to test the Realtime audio path offline. It plays a short tone and reports microphone levels and playback completion. To hear your own voice, run the echo check below.
 
 ```sh
 ./bloodstream local-echo
@@ -194,7 +198,7 @@ One Bloodstream process served **1,000 concurrent WebSocket sessions** in the [v
 | 500 | 3.02 / 9.25 ms | 0.109 | 31.28 MiB |
 | 1,000 | 3.70 / 17.07 ms | 0.085 | 57.22 MiB |
 
-The [three-engine comparison](docs/benchmarks.md#v04-three-engine-results) covers 900 timed turns with one process per session. With four streaming sessions, median first audio was **0.372 ms for Bloodstream**, 0.367 ms for Flowcat and 1.578 ms for Pipecat. [Switching from periodic polling to Blood’s readiness queue](docs/benchmarks.md#effect-of-event-driven-scheduling) reduced measured CPU per streaming turn by 51%. Both workloads use local mock providers and exclude model inference and physical audio.
+The [three-engine comparison](docs/benchmarks.md#v04-three-engine-results) covers 900 timed turns with one process per session. With four streaming sessions, median first audio was **0.289 ms for Bloodstream**, 0.350 ms for Flowcat and 1.431 ms for Pipecat. Bloodstream used 0.663 ms of CPU per turn and 22.94 MiB combined RSS. Bloodstream and Flowcat's trial medians overlapped. Both workloads use local mock providers and exclude model inference and physical audio.
 
 ## Verification
 

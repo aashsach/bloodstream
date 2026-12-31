@@ -67,6 +67,11 @@ jobs:
           uv run --no-project --python 3.12 --with-requirements dsp/requirements.txt python dsp/test_dsp.py
           uv run --no-project --python 3.12 --with opentelemetry-exporter-otlp-proto-http python ops/check_telemetry.py
       - if: matrix.target == 'linux-x86_64'
+        name: Build WebAssembly for the playground
+        run: |
+          sudo apt-get install -y lld
+          sh wasm/build.sh
+      - if: matrix.target == 'linux-x86_64'
         name: Verify playground and SmallWebRTC client in Chromium
         env:
           BLOODSTREAM_TEST_SDK: '1'
@@ -76,10 +81,8 @@ jobs:
           bridges/interop/node_modules/.bin/playwright install chromium --only-shell
           uv run --project bridges --locked --extra webrtc --python 3.12 --with playwright python -B -m unittest -v bridges.test_playground bridges.test_browser bridges.test_browser_realtime
       - if: matrix.target == 'linux-x86_64'
-        name: Verify standalone WebAssembly audio in Node and Chromium
+        name: Verify WebAssembly audio and agents in Node and Chromium
         run: |
-          sudo apt-get install -y lld
-          sh wasm/build.sh
           node wasm/check.mjs --chromium
           cd wasm
           sha256sum bloodstream.wasm > bloodstream.wasm.sha256

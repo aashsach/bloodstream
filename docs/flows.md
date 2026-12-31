@@ -4,7 +4,7 @@ A flow gives each conversation a current node. That node determines the prompt a
 
 ## Try a conversation
 
-Run the [booking example](../app/booking/booking.blood) offline. Each command starts a fresh session. Each argument is one user turn.
+Run the [booking example](../core/booking/booking.blood) offline. Each command starts a fresh session. Each argument is one user turn.
 
 ```sh
 ./bloodstream flow-demo morning yes
@@ -60,7 +60,7 @@ The live booking path polls recognition, a nonblocking Chat Completions request 
 
 ## Use the Blood API
 
-Provide an implementation of each of two services. The [scripted model and handlers](../app/booking/booking.blood) are a runnable example.
+Provide an implementation of each of two services. The [scripted model and handlers](../core/booking/booking.blood) are a runnable example.
 
 ```blood
 provide { booking.Script, booking.Handlers } {

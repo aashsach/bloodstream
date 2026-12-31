@@ -1,0 +1,45 @@
+namespace local
+
+/// Exercise the same duplex callbacks as local-realtime without storing or
+/// transmitting audio. A drained queue measures delivery to the audio unit.
+pub fn check_audio() -> str needs { Duplex, std.sys.Clock } fails { services.Failure } {
+    let voice = open_voice()
+    if !voice { open()? }
+    defer close()
+    let path = if voice { "VoiceProcessingIO" } else { "AudioQueue" }
+    let signal = mock.beep()
+    let deadline = std.sys.Clock.now() + 5000000000
+    let count: u64 = 0
+    let peak: i64 = 0
+    let rate: u32 = 0
+    while count < 60 && std.sys.Clock.now() < deadline && !stopping() {
+        let .Some(frame) = read()? else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+            continue
+        }
+        rate = frame.rate
+        for i in 0..(frame.pcm.len() / 2) {
+            let sample = std.bytes.load_i16_le(frame.pcm, i * 2).to_i64()
+            if sample > peak { peak = sample }
+            if -sample > peak { peak = -sample }
+        }
+        count += 1
+        if count == 20 && !write(signal)? {
+            fail services.Failure { reason: "test signal rejected" }
+        }
+    }
+    if count != 60 { fail services.Failure { reason: "microphone stopped or timed out" } }
+    if pending()? { fail services.Failure { reason: "playback did not drain" } }
+    if peak == 0 { fail services.Failure { reason: "microphone returned only silence" } }
+    "$path: $count microphone frames at $rate Hz, peak $peak, ${signal.pcm.len()} playback bytes drained"
+}
+
+test "local audio check submits one signal and drains it without hardware" {
+    let frames_in: Vec<frames.Audio> = []
+    for _ in 0..60u64 { frames_in.push(frames.Audio { pcm: Vec.filled<u8>(640, 1) }) }
+    provide { std.sys.Clock.Fixed, Simulated(move frames_in) } {
+        let report = check_audio()?
+        assert report.contains("60 microphone frames")
+        assert PlaybackLog.submitted_bytes() == mock.beep().pcm.len()
+    }
+}

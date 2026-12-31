@@ -1,10 +1,10 @@
-namespace booking
+namespace booking_cli
 
 /// Run one conversation with one argument per utterance.
 pub fn conversation(inputs: [str]) needs { flows.Model, std.sys.Stdio }
     fails { services.Failure, std.sys.IoError } {
-    provide { Handlers } {
-        let manager = flows.start(graph())?
+    provide { booking.Handlers } {
+        let manager = flows.start(booking.graph())?
         for text in inputs {
             let reply = manager.turn(text)?
             std.sys.Stdio.write_out("[${manager.node()}] $reply\n")?
@@ -15,8 +15,8 @@ pub fn conversation(inputs: [str]) needs { flows.Model, std.sys.Stdio }
 
 pub fn microphone() needs { flows.Model, services.STTService, services.TTSService, local.Device, std.sys.Stdio }
     fails { services.Failure, std.sys.IoError } {
-    provide { Handlers } {
-        let manager = flows.start(graph())?
+    provide { booking.Handlers } {
+        let manager = flows.start(booking.graph())?
         std.sys.Stdio.write_out("Demo appointment. Say morning or afternoon, then answer yes or no.\n")?
         for _ in 0..6u64 {
             std.sys.Stdio.write_out("[${manager.node()}] Recording three seconds...\n")?

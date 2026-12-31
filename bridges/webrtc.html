@@ -59,6 +59,13 @@ canvas {display: block; width: 100%; height: clamp(156px, 24vh, 240px)}
 #bot::before {color: var(--mint)}
 .meter.active {color: white; font-weight: 600}
 #activity {text-align: center; padding: 0 16px 22px; font-size: 14px; color: #cbc9ce}
+#local {padding: 12px 23px; border-top: 1px solid var(--line); color: var(--dim); font-size: 13px}
+#local b {border: 1px solid #375a50; background: #70dfbc0c; color: var(--mint);
+  padding: 3px 6px; margin-right: 8px; font: 600 11px var(--mono); border-radius: 5px}
+#rate {font: 12px var(--mono); margin-left: auto}
+#speech {color: #dedde1}
+#local[data-state="Speech"] #speech {color: var(--mint); font-weight: 600}
+#local[data-state="Unavailable"] b {color: var(--dim); border-color: var(--line); background: none}
 .actions {justify-content: center; gap: 10px; padding: 22px 16px; border-top: 1px solid var(--line)}
 #call {background: var(--red); border-color: transparent; color: #200806; font-weight: 660; min-width: 140px}
 #call.live, #mute[aria-pressed=true] {background: #3b2424; color: #ff8980; border-color: #70322f}
@@ -106,6 +113,8 @@ input {width: 20px; height: 20px; accent-color: var(--red)}
   .title {order: -2; margin: 22px 0 12px}
   .notice {order: -1; padding: 0 0 16px; font-size: 12px}
   .actions button {padding-inline: 13px}
+  #local {padding-inline: 14px}
+  #rate {display: none}
   #call {min-width: 118px}
   #mute span, #interrupt span {display: none}
   dl {grid-template-columns: 1fr 1fr; padding: 0}
@@ -116,6 +125,15 @@ input {width: 20px; height: 20px; accent-color: var(--red)}
 #access {padding: 15px 18px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px}
 #access div {flex: 1 1 310px}
 #access p {font-size: 13px; color: #ddd}
+#booking {margin: 18px 0 8px; padding: 16px 22px; scroll-margin-top: 15px}
+#booking summary {font-size: 16px; font-weight: 590; cursor: pointer}
+#booking summary span {color: var(--mint); font: 12px var(--mono); float: right; padding: 4px 0}
+#booking p {color: var(--dim); font-size: 13px; margin: 6px 0 18px}
+#booking-reply {display: block; font-size: 19px; letter-spacing: -.02em}
+#booking-form {display: flex; flex-wrap: wrap; gap: 9px; margin-top: 14px}
+#booking-input {flex: 1 1 200px; width: 100%; min-width: 0; height: auto; background: #101013;
+  border: 1px solid #48484f; border-radius: 12px; padding: 12px; cursor: text}
+#booking-form button[type=submit] {background: var(--mint); color: #112a20}
 #code {width: min(100%, 250px); height: auto; padding: 10px; background: #101013;
   color: var(--ink); font: 14px var(--mono); border: 1px solid #595961; border-radius: 8px; cursor: text}
 </style>
@@ -159,6 +177,11 @@ input {width: 20px; height: 20px; accent-color: var(--red)}
         <canvas aria-hidden="true"></canvas>
         <p id="activity" role="status">Start a call to test your voice agent</p>
       </div>
+      <div id="local" class="row" title="Local speech detection runs in this browser. The agent handles its own turn timing.">
+        <span><b>Wasm</b>Local speech</span>
+        <span id="rate"></span>
+        <span id="speech" role="status">Loading</span>
+      </div>
       <div class="actions">
         <button id="call">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3H4a2 2 0 0 0-2 2c0 8 9 17 17 17a2 2 0 0 0 2-2v-3l-5-2-2 2a16 16 0 0 1-7-7l2-2-2-5Z"/></svg>
@@ -196,6 +219,16 @@ input {width: 20px; height: 20px; accent-color: var(--red)}
     <div><dt>First audio</dt><dd><bdi id="first_audio_ms">—</bdi> <span>ms</span></dd></div>
     <div><dt>Total turn</dt><dd><bdi id="total_ms">—</bdi> <span>ms</span></dd></div>
   </dl>
+  <details class="panel" id="booking" hidden>
+    <summary>Try a booking flow <span id="booking-state">Wasm · choose</span></summary>
+    <p>This scripted agent runs in your browser. No microphone, API key or calendar access needed.</p>
+    <output id="booking-reply" aria-live="polite">Morning or afternoon?</output>
+    <form id="booking-form">
+      <input id="booking-input" maxlength="512" aria-label="Booking reply" placeholder="Type morning or afternoon" autocomplete="off" required>
+      <button type="submit">Send</button>
+      <button type="button" class="quiet" id="booking-reset">Start over</button>
+    </form>
+  </details>
   <div class="notice">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></svg>
     <p>Start call opens your microphone. Use headphones to prevent feedback. Live providers can receive audio and charge for usage.</p>
@@ -422,8 +455,66 @@ const canvas = document.querySelector("canvas"), pen = canvas.getContext("2d");
 function monitor(s, stream, color) {
   const analyser = s.context.createAnalyser();
   analyser.fftSize = 2048;
-  s.context.createMediaStreamSource(stream).connect(analyser);
+  const source = s.context.createMediaStreamSource(stream);
+  source.connect(analyser);
   s.traces.push({analyser, color, samples: new Float32Array(analyser.fftSize)});
+  return source;
+}
+
+// Keep local detection independent of the WebRTC track and server events.
+function localStatus(state, rate = 0) {
+  $("local").dataset.state = state;
+  $("speech").textContent = state;
+  $("rate").textContent = rate ? (rate / 1000) + " → 16 kHz" : "";
+}
+const detector = (async () => {
+  try {
+    const module = await WebAssembly.compileStreaming(fetch("/bloodstream.wasm", {redirect: "error"}));
+    localStatus(window.AudioWorkletNode ? "Ready" : "Unavailable");
+    return module;
+  } catch {
+    localStatus("Unavailable");
+    return null;
+  }
+})();
+function stopMonitor(s) {
+  if (!s.detector) return;
+  s.localSource?.disconnect(s.detector);
+  s.localSource = null;
+  s.detector.port.postMessage("stop");
+  s.detector.port.close();
+  s.detector = null;
+}
+async function listenLocally(s, source) {
+  const module = await detector;
+  if (!module || session !== s) return;
+  const rate = s.context.sampleRate;
+  function unavailable() {
+    if (session !== s) return;
+    stopMonitor(s);
+    localStatus("Unavailable");
+  }
+  try {
+    if (rate < 8000 || rate > 48000 || rate % 50) return unavailable();
+    await s.context.audioWorklet.addModule("/voice-monitor.js");
+    if (session !== s) return;
+    const node = s.detector = new AudioWorkletNode(s.context, "voice-monitor", {
+      channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0,
+      processorOptions: {module}
+    });
+    node.onprocessorerror = unavailable;
+    node.port.onmessage = ({data}) => {
+      if (s === session && s.detector === node && !s.muted) localStatus(data ? "Speech" : "Quiet", rate);
+    };
+    if (s.muted) {
+      node.port.postMessage("mute");
+      localStatus("Muted", rate);
+    }
+    source.connect(node);
+    s.localSource = source;
+  } catch {
+    unavailable();
+  }
 }
 function draw() {
   const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1;
@@ -477,6 +568,10 @@ function end(s, reason) {
   cancelAnimationFrame(s.animation);
   s.stream?.getTracks().forEach(track => track.stop());
   s.peer?.close();
+  if (s.detector) {
+    stopMonitor(s);
+    localStatus("Ready");
+  }
   s.context?.close();
   audio.srcObject = null;
   audio.controls = false;
@@ -540,7 +635,7 @@ async function start() {
     const track = stream.getAudioTracks()[0];
     track.onended = () => end(s, "Microphone disconnected.");
     peer.addTrack(track, stream);
-    monitor(s, stream, "#ff554b");
+    listenLocally(s, monitor(s, stream, "#ff554b"));
     draw();
     peer.ontrack = event => {
       if (session !== s) return;
@@ -586,6 +681,10 @@ mute.onclick = () => {
   const s = session;
   s.muted = !s.muted;
   s.stream.getAudioTracks()[0].enabled = !s.muted;
+  if (s.detector) {
+    s.detector.port.postMessage(s.muted ? "mute" : "unmute");
+    localStatus(s.muted ? "Muted" : "Quiet", s.context.sampleRate);
+  }
   refresh(s);
 };
 interrupt.onclick = () => {
@@ -604,5 +703,6 @@ $("clear").onclick = clearTranscript;
 $("settings").onclick = () => $("options").showModal();
 window.addEventListener("pagehide", () => end(session));
 </script>
+<script src="/booking.js"></script>
 </body>
 </html>
