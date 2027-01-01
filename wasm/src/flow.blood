@@ -1,0 +1,223 @@
+namespace voicewasm
+
+// Keep the ABI separate from the native types. In particular, never accept a
+// serialized invocation or task ticket from a model as authority to run a tool.
+@derive(std.Json)
+priv struct ToolSpec { name: str, description: str, parameters: str }
+
+@derive(std.Json)
+priv struct NodeSpec {
+    name: str
+    prompt: str
+    tools: Vec<ToolSpec>
+    terminal: bool
+    wait_for_user: bool
+    reset: bool
+}
+
+@derive(std.Json)
+priv struct GraphSpec { initial: str, nodes: Vec<NodeSpec>, max_calls: u64, max_history: u64 }
+
+@derive(std.Json)
+priv struct WireCall { id: str, name: str, arguments: str }
+
+@derive(std.Json)
+priv struct Message {
+    role: str
+    content: str
+    call_id: str
+    call: Option<WireCall> = .None
+}
+
+@derive(std.Json)
+priv struct ModelJob {
+    kind: str = "model"
+    task: u64
+    node: str
+    prompt: str
+    history: Vec<Message> = []
+    tools: Vec<ToolSpec> = []
+}
+
+@derive(std.Json)
+priv struct ToolJob { kind: str = "tool", task: u64, node: str, id: str, name: str, arguments: str }
+
+@derive(std.Json)
+priv struct SpeechJob { kind: str = "speech", task: u64, node: str, reply: str, finished: bool }
+
+@derive(std.Json)
+priv struct Completion {
+    kind: str
+    text: str = ""
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+    content: Option<str> = .None
+    next: str = ""
+}
+
+// Graphs have no pre/post actions. Tools are always dispatched asynchronously.
+priv layer Deferred: flows.Handlers {
+    fn action(_node: str, _name: str, _state: Map<str, str>) -> Map<str, str> fails { services.Failure } {
+        fail services.Failure { reason: "unsupported action" }
+    }
+    fn invoke(_node: str, _call: flows.Call, _state: Map<str, str>) -> flows.Result fails { services.Failure } {
+        fail services.Failure { reason: "use deferred tool dispatch" }
+    }
+}
+
+priv struct Draft {
+    pending: flows.Pending
+    ticket: runtime.Ticket
+    event: str
+    call_id: str = ""
+}
+
+priv struct HostFlow {
+    life: runtime.Agent
+    flow: flows.Manager
+    draft: Option<Draft> = .None
+}
+
+@export("flow_new")
+pub fn flow_new(config: [u8]) -> u64 {
+    if config.len() > 65536 { return 0 }
+    let spec = std.json.decode_bytes<GraphSpec>(config) ?? { return 0 }
+    let graph = flows.Graph {
+        initial: spec.initial, nodes: [], max_calls: spec.max_calls, max_history: spec.max_history
+    }
+    for n in spec.nodes {
+        let node = flows.Node {
+            name: n.name.clone(), prompt: n.prompt.clone(), terminal: n.terminal, wait_for_user: n.wait_for_user,
+            context: if n.reset { .Reset } else { .Append }
+        }
+        for tool in n.tools {
+            node.tools.push(flows.Tool {
+                name: tool.name.clone(), description: tool.description.clone(), parameters: tool.parameters.clone()
+            })
+        }
+        graph.nodes.push(move node)
+    }
+    provide { Deferred } {
+        let flow = flows.start(graph) ?? { return 0 }
+        match std.hot.try_box_new(HostFlow { life: runtime.Agent.new(), flow }) {
+            .Ok(handle) => handle
+            .Err(_) => 0
+        }
+    }
+}
+
+priv fn model_job(mut s: HostFlow, move pending: flows.Pending) -> Draft fails { services.Failure } {
+    let request = pending.request(s.flow)?
+    let ticket = s.life.schedule(.Model)?
+    let job = ModelJob { task: ticket.task, node: pending.node(), prompt: request.prompt }
+    for tool in request.tools {
+        job.tools.push(ToolSpec {
+            name: tool.name.clone(), description: tool.description.clone(), parameters: tool.parameters.clone()
+        })
+    }
+    for entry in request.history {
+        let message = Message {
+            role: entry.role.clone(), content: entry.content.clone(), call_id: entry.call_id.clone()
+        }
+        if entry.call is .Some(call) {
+            message.call = .Some(WireCall {
+                id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone()
+            })
+        }
+        job.history.push(move message)
+    }
+    Draft { pending, ticket, event: std.json.encode(job) }
+}
+
+@export("flow_begin")
+pub fn flow_begin(handle: u64, transcript: [u8]) -> u64 {
+    if transcript.len() > 4096 { return 0 }
+    let text = std.text.from_utf8_slice(transcript) ?? { return 0 }
+    std.hot.try_with_box_mut<HostFlow, u64>(handle, |mut s| {
+        let pending = flows.begin(s.flow, text) ?? { return 0 }
+        let generation = s.life.begin() ?? { return 0 }
+        let draft = model_job(mut s, move pending) ?? { s.life.interrupt(); return 0 }
+        s.draft = .Some(move draft)
+        generation
+    }) ?? 0
+}
+
+// Poll is read-only, including on insufficient output capacity.
+@export("flow_poll")
+pub fn flow_poll(handle: u64, generation: u64, mut out: [u8]) -> i32 {
+    std.hot.try_with_box<HostFlow, i32>(handle, |s| {
+        if !s.life.current(generation) { return -1 }
+        let .Some(d) = s.draft else { return -1 }
+        if out.len() < d.event.len() { return -2 }
+        for i in 0..d.event.len() { out[i] = d.event.byte(i) }
+        d.event.len().to_i32()
+    }) ?? -1
+}
+
+priv fn respond(mut s: HostFlow, move d: Draft, r: Completion)
+    needs { flows.Handlers } fails { services.Failure } {
+    if !s.life.complete(d.ticket) { fail services.Failure { reason: "stale task" } }
+    if d.ticket.kind == .Model && r.kind == "call" {
+        let job = d.pending.dispatch(s.flow, flows.Call {
+            id: r.id.clone(), name: r.name.clone(), arguments: r.arguments.clone()
+        })?
+        let ticket = s.life.schedule(.Tool)?
+        let event = std.json.encode(ToolJob {
+            task: ticket.task, node: job.node, id: job.call.id.clone(),
+            name: job.call.name, arguments: job.call.arguments
+        })
+        s.draft = .Some(Draft { pending: d.pending, ticket, event, call_id: job.call.id })
+    } else if d.ticket.kind == .Tool && r.kind == "result" {
+        let .Some(content) = r.content else { fail services.Failure { reason: "missing tool content" } }
+        let result = flows.Result { content: content.clone(), state: Map.new<str, str>() }
+        if !r.next.is_empty() { result.next = .Some(r.next.clone()) }
+        d.pending.resolve_tool(s.flow, d.call_id, move result)?
+        let draft = model_job(mut s, move d.pending)?
+        s.draft = .Some(move draft)
+    } else if d.ticket.kind == .Model && r.kind == "text" {
+        let _ = d.pending.resume(s.flow, .Text(r.text.clone()))?
+        let ticket = s.life.schedule(.Speech)?
+        let event = std.json.encode(SpeechJob {
+            task: ticket.task, node: d.pending.node(), reply: r.text.clone(), finished: d.pending.finished()
+        })
+        s.draft = .Some(Draft { pending: d.pending, ticket, event })
+    } else if d.ticket.kind == .Speech && r.kind == "commit" {
+        s.flow.commit(move d.pending)?
+        s.life.finish()
+        if s.flow.finished() { s.life.close() }
+    } else {
+        fail services.Failure { reason: "unexpected flow completion" }
+    }
+}
+
+@export("flow_resume")
+pub fn flow_resume(handle: u64, generation: u64, task: u64, data: [u8]) -> bool {
+    if data.len() > 65536 { return false }
+    let r = std.json.decode_bytes<Completion>(data) ?? { return false }
+    provide { Deferred } {
+        std.hot.try_with_box_mut<HostFlow, bool>(handle, |mut s| {
+            if !s.life.current(generation) { return false }
+            let .Some(current) = s.draft else { return false }
+            if current.ticket.task != task { return false }
+            let .Some(d) = s.draft.take() else { return false }
+            respond(mut s, move d, r) ?? { s.life.interrupt(); return false }
+            true
+        }) ?? false
+    }
+}
+
+@export("flow_interrupt")
+pub fn flow_interrupt(handle: u64, generation: u64) -> bool {
+    std.hot.try_with_box_mut<HostFlow, bool>(handle, |mut s| {
+        if !s.life.current(generation) { return false }
+        s.life.interrupt()
+        s.draft = .None
+        true
+    }) ?? false
+}
+
+@export("flow_drop")
+pub fn flow_drop(handle: u64) -> bool {
+    std.hot.try_box_drop<HostFlow>(handle)
+}

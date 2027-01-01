@@ -1,0 +1,28 @@
+{
+  "name": "@aashsach/bloodstream",
+  "version": "0.4.0",
+  "description": "Browser and Node host for Bloodstream WebAssembly agents and audio pipelines",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./bloodstream.wasm": "./bloodstream.wasm"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "pipeline.js",
+    "pipeline.d.ts",
+    "AUDIO.md",
+    "bloodstream.wasm",
+    "THIRD_PARTY_NOTICES",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "bundle": "sh pack.sh"
+  }
+}

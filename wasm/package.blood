@@ -2,7 +2,11 @@ Package {
     name: "voicewasm"
     version: "0.4.0"
     src: "src"
-    ffi: Ffi { symbols: ["vad_new", "vad_silero_new", "vad_push", "vad_drop", "resample", "agent_new", "agent_begin", "agent_step", "agent_audio", "agent_interrupt", "agent_drop"] }
+    ffi: Ffi { symbols: [
+        "vad_new", "vad_silero_new", "vad_push", "vad_drop", "resample",
+        "agent_new", "agent_begin", "agent_step", "agent_audio", "agent_interrupt", "agent_drop",
+        "flow_new", "flow_begin", "flow_poll", "flow_resume", "flow_interrupt", "flow_drop"
+    ] }
     deps: [
         Dep { name: "voicecore", source: .Path { path: "../core" }, caps: [.Scheduler] }
     ]

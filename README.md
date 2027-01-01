@@ -4,7 +4,7 @@
 
 **Build real-time voice agents in [Blood](https://github.com/anomalyco/blood). Inspired by [Pipecat](https://github.com/pipecat-ai/pipecat).**
 
-[Download](https://github.com/aashsach/bloodstream/releases/latest) · [Quick start](#quick-start) · [Flows](#conversation-flows) · [Browser playground](#browser-playground) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
+[Download](https://github.com/aashsach/bloodstream/releases/latest) · [Quick start](#quick-start) · [Wasm SDK](#wasm-sdk) · [Flows](#conversation-flows) · [Browser playground](#browser-playground) · [Talk to it](#continuous-conversation) · [Benchmarks](#benchmarks) · [Capabilities](#capabilities) · [Verification](#verification) · [WebSocket guide](docs/websocket.md) · [Contribute](CONTRIBUTING.md)
 
 </div>
 
@@ -34,7 +34,22 @@ assistant: Hello from Bloodstream
 
 Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known audio buffer, so you can check the entire path down to the last sample.
 
-For browser or Node audio processing, run `sh wasm/build.sh` to build [the standalone WebAssembly module](wasm/). It resamples PCM, detects speech with RMS or Silero and runs a scripted booking agent locally. The WebRTC call and live provider connections have separate transports.
+### Wasm SDK
+
+Build an agent with [JavaScript or TypeScript](sdk/) and choose the callbacks that handle recognition, model requests, tools and synthesis. Wasm manages the conversation history, tool permissions, flow transitions and interruptions. The SDK includes RMS and Silero speech detection, resampling, microphone capture and playback.
+
+From the repository root with Blood 0.0.28, `wasm-ld` and Node 24+, try these [offline examples](examples/wasm/).
+
+```sh
+sh wasm/build.sh
+node examples/wasm/text.mjs       # Remember a user's first idea
+node examples/wasm/pipeline.mjs   # Remove personal details before processing
+node examples/wasm/flow.mjs       # Call tools to record, retry and approve an intro
+node examples/wasm/interrupt.mjs  # Cancel a slow reply and start a new turn
+node examples/wasm/serve.mjs      # Open the interactive recording booth
+```
+
+Visit [the recording booth](http://127.0.0.1:8080/examples/wasm/) after starting the server. Type a show title, record a take or type an intro, then retry or keep it. Audio stays on your device. The demo uses scripted replies. For real speech services, see the [voice assistant integration](examples/wasm/voice.ts) and [backend contracts](sdk/README.md#connect-live-speech-providers).
 
 ### Conversation flows
 

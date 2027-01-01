@@ -9,6 +9,7 @@
 /bloodstream
 /wasm/*.wasm
 /wasm/*.wasm.sha256
+/sdk/*.tgz
 
 # Beads / Dolt files (added by bd init)
 .dolt/

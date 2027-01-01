@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recording booth · Bloodstream</title>
+  <link rel="stylesheet" href="booth.css">
+</head>
+<body>
+  <header>
+    <strong><svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path stroke="currentColor" stroke-width="3" stroke-linecap="round" d="M2 12v4m6-9v14m6-18v22m6-17v12m6-8v4"/></svg> Bloodstream</strong>
+    <a href="./booth.mjs">View agent code ↗</a>
+  </header>
+  <main>
+    <p class="eyebrow">Wasm example / 03</p>
+    <h1>Recording booth</h1>
+    <p>Write or record a podcast intro. A scripted agent guides you through one take, entirely on this device.</p>
+    <section aria-label="Recording session">
+      <aside>
+        <div class="deck">
+          <div><span id="status">Loading</span><span id="time">00:00</span></div>
+          <canvas width="560" height="144" aria-hidden="true"></canvas>
+          <div class="controls">
+            <button disabled id="mic">Record intro</button>
+            <button disabled id="play">Replay</button>
+          </div>
+        </div>
+        <ol aria-label="Session steps">
+          <li id="title">Show title</li>
+          <li id="intro">Opening line</li>
+          <li id="review">Review take</li>
+          <li id="done">Wrap up</li>
+        </ol>
+      </aside>
+      <div class="dialog">
+        <div class="bar"><strong>Studio assistant</strong><button id="reset" disabled>Start over</button></div>
+        <div id="log" role="log" aria-label="Conversation"></div>
+        <div id="choices"></div>
+        <form>
+          <input aria-label="Your message" placeholder="Type a show title" required maxlength="300" autocomplete="off" disabled>
+          <button id="send" disabled>Send</button>
+        </form>
+        <div role="alert"></div>
+      </div>
+    </section>
+    <footer>Silero detects voice activity. It stops recording after a pause and reports duration only. No transcription or uploads. Starting over or leaving clears the take.</footer>
+  </main>
+  <script type="module" src="browser.mjs"></script>
+</body>
+</html>

@@ -11,7 +11,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
 git archive -o "$stage/source.tar" HEAD -- README.md CONTRIBUTING.md LICENSE THIRD_PARTY_NOTICES .env.example \
     Dockerfile .dockerignore .github/workflows/build.yml package.blood package.lock workspace.blood \
-    app core wasm docs bridges dsp ops examples benchmarks
+    app core wasm sdk docs bridges dsp ops examples benchmarks
 tar xf "$stage/source.tar" -C "$stage/$name"
 install -m 755 bloodstream "$stage/$name/bloodstream"
 tar czf "$name.tar.gz" -C "$stage" "$name"
@@ -24,6 +24,8 @@ tar xzf "$name.tar.gz" -C "$stage/test"
     test -s THIRD_PARTY_NOTICES
     test -f bridges/realtime.py
     test -f core/audio/silero.blood
+    test -f sdk/index.js
+    test -f examples/wasm/serve.mjs
     ./bloodstream demo
     ./bloodstream flow-demo | grep -Fx '[booked] Morning appointment booked.'
 )

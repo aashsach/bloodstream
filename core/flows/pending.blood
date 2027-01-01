@@ -128,3 +128,7 @@ pub fn Manager.commit(mut m: Manager, move p: Pending) fails { services.Failure 
     m.ended = p.ended
     m.revision += 1
 }
+
+/// The host may preview a draft's destination before acknowledging playback.
+pub fn Pending.node(p: Pending) -> str { p.current.clone() }
+pub fn Pending.finished(p: Pending) -> bool { p.ended }

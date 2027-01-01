@@ -64,6 +64,10 @@ jobs:
           uv run --no-project --python 3.12 --with-requirements dsp/requirements.txt python dsp/test_dsp.py
           uv run --no-project --python 3.12 --with opentelemetry-exporter-otlp-proto-http python ops/check_telemetry.py
       - if: matrix.target == 'linux-x86_64'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - if: matrix.target == 'linux-x86_64'
         name: Build WebAssembly for the playground
         run: |
           sudo apt-get install -y lld
@@ -81,6 +85,13 @@ jobs:
         name: Verify WebAssembly audio and agents in Node and Chromium
         run: |
           node wasm/check.mjs --chromium
+          node wasm/generic-check.mjs --chromium
+          node --test sdk/*.test.mjs
+          npx --yes --package typescript@5.9.3 tsc --strict --noEmit --target es2022 --module nodenext examples/wasm/voice.ts
+          for example in text pipeline flow interrupt check; do
+            node "examples/wasm/$example.mjs"
+          done
+          npm --prefix sdk run bundle
           cp THIRD_PARTY_NOTICES wasm/
           cd wasm
           sha256sum bloodstream.wasm > bloodstream.wasm.sha256
@@ -93,6 +104,12 @@ jobs:
             wasm/bloodstream.wasm
             wasm/bloodstream.wasm.sha256
             wasm/THIRD_PARTY_NOTICES
+      - if: matrix.target == 'linux-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodstream-sdk
+          if-no-files-found: error
+          path: sdk/*.tgz
       - name: Package executable
         run: sh ops/package.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4

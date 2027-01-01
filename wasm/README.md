@@ -1,6 +1,6 @@
 # WebAssembly audio and agents
 
-Run Bloodstream’s [energy or Silero detector](../core/audio/vad.blood), [resampler](../core/audio/resample.blood) and [scripted agent](src/agent.blood) in a browser or Node. The module has no host imports. Your host supplies PCM audio and handles device access, playback and networking. Keep provider credentials on the server.
+Run Bloodstream’s [energy or Silero detector](../core/audio/vad.blood), [resampler](../core/audio/resample.blood) and [configurable agents](src/flow.blood) in a browser or Node. The module has no host imports. Your host supplies PCM audio and handles device access, playback and networking. Keep provider credentials on the server.
 
 The module embeds [silero.blood](https://github.com/Heman10x-NGU/silero.blood) and the Silero VAD v6.3 weights. No separate model download is needed at runtime. Include [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) when redistributing the module.
 
@@ -23,7 +23,11 @@ bridges/interop/node_modules/.bin/playwright install chromium --only-shell
 node wasm/check.mjs --chromium
 ```
 
-## Offline agent
+## Configurable agents
+
+Start with the [TypeScript and JavaScript SDK](../sdk/) or [runnable examples](../examples/wasm/). For a custom host, the [flow protocol](PROTOCOL.md) covers graph configuration, async model and tool calls, synthesis, cancellation and commit. Run `node wasm/generic-check.mjs` to test these exports. Append `--chromium` for browser coverage.
+
+## Offline booking agent
 
 In the [mock playground](../docs/transports.md#browser-playground), open **Try a booking flow**. The module shares the native [booking graph and handlers](../core/booking/booking.blood), [Flow Manager](../core/flows/manager.blood), [agent runtime](../core/runtime/agent.blood) and [pipeline](../core/pipeline/pipeline.blood). The host supplies text. The scripted model and tools run inside Wasm. A successful turn generates a mock 240 ms tone and commits the flow. The playground displays the answer without playing that tone. No network, microphone or calendar access is needed after loading.
 
@@ -36,7 +40,7 @@ In the [mock playground](../docs/transports.md#browser-playground), open **Try a
 | `agent_audio(handle, outPtr, capacity)` | Copies the most recent tone until the next accepted turn. Returns 11,520 bytes of 24 kHz mono PCM16LE, 0 if absent, −1 for an invalid handle or −2 for insufficient capacity. |
 | `agent_drop(handle)` | Releases the session, including any pending turn. Returns 1 on success or 0 for an invalid handle. |
 
-Keep handles and generations paired within a module instance. The host can yield between steps or interrupt a pending turn. See [the JavaScript example](../bridges/booking.js) and [the interruption tests](check.mjs). The current exports implement the booking example only. Custom graphs, provider networking and real speech recognition and synthesis require separate adapters.
+Keep handles and generations paired within a module instance. The host can yield between steps or interrupt a pending turn. See [the JavaScript example](../bridges/booking.js) and [the interruption tests](check.mjs). The `agent_*` functions are specific to booking. Use `flow_*` for custom graphs. The host supplies networking, speech recognition and synthesis.
 
 ## Browser example
 
