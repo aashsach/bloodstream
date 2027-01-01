@@ -53,7 +53,7 @@ node examples/wasm/interrupt.mjs
 
 ## Connect real speech providers
 
-For a separate TypeScript integration, [voice.ts](voice.ts) connects a microphone, Silero, transcription, chat, synthesis and speaker playback. It requires [three server endpoints](../../sdk/README.md#connect-live-speech-providers) you supply. Unlike the local walkthroughs, this sends audio and text to your server and may incur provider charges.
+For a separate TypeScript integration, [voice.ts](voice.ts) connects a microphone, Silero, transcription, chat, synthesis and speaker playback. Start the [provider gateway](../../docs/providers.md#sdk-gateway) and use its local access code. See [SDK examples](../../sdk/README.md#connect-live-speech-providers) for provider selection and live Deepgram transcripts. Unlike the local walkthroughs, this sends audio and text to your server and may incur provider charges.
 
 ## Test the browser example
 

@@ -14,6 +14,7 @@ def main():
     commands = parser.add_subparsers(dest="mode", required=True)
     for name, port in (
         ("playground", 8090),
+        ("gateway", 8092),
         ("webrtc", 8090),
         ("twilio", 8091),
         ("sip", 5062),

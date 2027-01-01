@@ -1,5 +1,6 @@
 import type { AudioFrame, Processor, RunOptions } from "./pipeline.js";
 export * from "./pipeline.js";
+export * from "./providers.js";
 
 export interface Runtime {
   readonly exports: WebAssembly.Exports & { memory: WebAssembly.Memory };

@@ -24,12 +24,51 @@ with `DEEPGRAM_API_KEY`, `OPENAI_API_KEY` and `CARTESIA_API_KEY` set:
 | [Synthesis](https://elevenlabs.io/docs/api-reference/text-to-speech/stream) | `BLOODSTREAM_TTS=elevenlabs` | `ELEVENLABS_API_KEY` | `ELEVENLABS_MODEL=eleven_flash_v2_5`, `ELEVENLABS_VOICE_ID=JBFqnCBsd6RMkjVDRZzb` |
 | [Synthesis](https://docs.cartesia.ai/api-reference/tts/bytes) | `BLOODSTREAM_TTS=cartesia` | `CARTESIA_API_KEY` | `CARTESIA_MODEL=sonic-3.6`, `CARTESIA_VOICE_ID=db6b0ed5-d5d3-463d-ae85-518a07d3c2b4` |
 
-Choose voices available to your account. In streaming mode, Deepgram receives
+Choose voices available to your account. In the native `stream-openai` mode, Deepgram receives
 WAV segments over HTTP and returns a final transcript per segment. Long turns
-can upload before the end of speech. There are no live Deepgram word deltas.
+can upload before the end of speech. For interim transcripts use the [SDK gateway](#sdk-gateway).
 OpenAI chat streams sentence fragments. Speech playback can start before the
 full reply arrives. ElevenLabs requests `pcm_24000`. Cartesia uses API version
 `2026-08-14` and raw `pcm_s16le`. All output is mono at 24 kHz.
+
+## SDK gateway
+
+The local gateway gives the [Wasm SDK](../sdk/README.md#connect-live-speech-providers) access to the native adapters. From the repository root, build both targets and start the gateway with keys in a private `.env`.
+
+```sh
+blood build --release
+sh wasm/build.sh
+(set -a && source ./.env && uv run --project bridges --locked --extra webrtc python -m bridges gateway)
+```
+
+The gateway listens on `http://127.0.0.1:8092`. It prints a temporary access code unless you set `BLOODSTREAM_TOKEN` (24–1024 printable ASCII characters without spaces). Pass this code to the SDK at runtime. Anyone with the code can make billable requests to all configured providers. Use a trusted local machine. Keep the code out of source files, URLs and logs. Restart to rotate a generated code.
+
+The default allowed browser origin is `http://127.0.0.1:8080`. Set `BLOODSTREAM_GATEWAY_ORIGIN` to your application's exact origin, without a trailing slash. Node clients can omit Origin. The gateway limits concurrent requests to four.
+
+| Operation | Gateway route | Input → output |
+| --- | --- | --- |
+| Buffered STT | POST `/api/transcribe/{openai,deepgram}` | 16 kHz mono PCM16LE → transcript |
+| Chat with tools | POST `/api/chat/openai` | SDK model request → JSON with `reply` or `call` |
+| Buffered TTS | POST `/api/speak/{openai,elevenlabs,cartesia}` | UTF-8 text → 24 kHz mono PCM16LE |
+| Live STT | WS `/api/live/deepgram` | 20 ms audio frames → interim and final transcripts with word timings |
+
+The SDK sends a bearer code for HTTP and authenticates in the first WebSocket message. Each buffered request starts a short-lived `bloodstream provider` worker with the selected provider's settings. Model and voice names come from the gateway environment. Provider selection comes from the SDK. Only the selected provider's key is required for an individual operation.
+
+The gateway opens a [Deepgram live connection](https://developers.deepgram.com/reference/speech-to-text/listen-streaming) for each `deepgramLive()` session. Send continuous 20 ms frames, including silence, for up to 60 seconds. Call `finish()` to request the remaining results and wait for closure. The gateway stops a session after 80 seconds including setup and drain. Use `close()` to discard a session. Chat and synthesis return complete responses.
+
+### Gateway verification
+
+Run the end-to-end loopback tests after building both targets. They use fixture credentials and require Node 24+.
+
+```sh
+uv run --project bridges --locked --extra webrtc python -B -m unittest -v bridges.test_gateway
+```
+
+For an optional **billable live check**, start the gateway with Deepgram, Cartesia and ElevenLabs keys. In another terminal, set `BLOODSTREAM_TOKEN` to the local access code, then run the command below. It synthesizes a fixed sentence with each voice provider and verifies that Deepgram hears “ocean” over HTTP and WebSocket. No microphone is used.
+
+```sh
+node examples/wasm/check-live.mjs --live
+```
 
 ## Data and failure handling
 

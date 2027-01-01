@@ -2,6 +2,8 @@
 
 A good first contribution is a regression test for a voice turn. Try a final audio chunk shorter than 40 ms or an interruption before the assistant finishes speaking.
 
+For vulnerabilities, follow the [private reporting and Blood scan instructions](SECURITY.md).
+
 ## Report a difference
 
 [Open an issue](https://github.com/aashsach/bloodstream/issues/new/choose) with the command, expected frame sequence and actual output. Include your OS and `blood --version`. For audio issues, include the sample rate, channel count and chunk size. Use synthetic samples and remove credentials, recordings and private transcripts.

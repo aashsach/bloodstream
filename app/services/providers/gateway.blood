@@ -1,0 +1,64 @@
+namespace gateway
+
+// The browser sends model context only. Endpoint, key, model and voice
+// settings come exclusively from the server's environment.
+@derive(std.Json)
+priv struct Tool { name: str, description: str, @std.Json(raw) parameters: str }
+@derive(std.Json)
+priv struct Call { id: str, name: str, @std.Json(raw) arguments: str }
+@derive(std.Json)
+priv struct Message {
+    role: str
+    content: str
+    call: Option<Call> = .None
+    @std.Json(rename: "callId") call_id: str = ""
+}
+@derive(std.Json)
+priv struct Request { node: str, prompt: str, history: Vec<Message>, tools: Vec<Tool> }
+@derive(std.Json)
+priv struct Text { reply: str }
+@derive(std.Json)
+priv struct Invocation { call: Call }
+
+priv fn chat(data: [u8]) -> str needs { flows.Model } fails { services.Failure } {
+    let invalid = services.Failure { reason: "invalid model request" }
+    let input = std.json.decode_bytes<Request>(data) ?? { fail invalid }
+    let request = flows.Request { prompt: input.prompt.clone(), tools: [], history: [] }
+    for t in input.tools {
+        request.tools.push(flows.Tool { name: t.name.clone(), description: t.description.clone(), parameters: t.parameters.clone() })
+    }
+    for m in input.history {
+        if m.role != "user" && m.role != "assistant" && m.role != "tool" { fail invalid }
+        let entry = flows.Entry { role: m.role.clone(), content: m.content.clone(), call_id: m.call_id.clone() }
+        if m.call is .Some(call) {
+            if m.role != "assistant" || !flows.is_object(call.arguments) { fail invalid }
+            entry.call = .Some(flows.Call { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+        }
+        request.history.push(move entry)
+    }
+    match flows.Model.complete(request)? {
+        .Text(reply) => std.json.encode(Text { reply }),
+        .Invoke(c) => std.json.encode(Invocation { call: Call { id: c.id, name: c.name, arguments: c.arguments } }),
+    }
+}
+
+pub fn run(operation: str) needs { services.STTService, services.TTSService, flows.Model, std.sys.Stdio }
+    fails { services.Failure, std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(audio.MAX_INPUT + 1)?
+    let invalid = services.Failure { reason: "invalid provider input" }
+    if data.is_empty() || data.len() > audio.MAX_INPUT { fail invalid }
+    match operation {
+        "transcribe" => {
+            let clip = frames.Audio { pcm: std.bytes.Bytes.into_vec(move data) }
+            std.sys.Stdio.write_out(services.STTService.transcribe(clip)?)?
+        },
+        "chat" => std.sys.Stdio.write_out(chat(data)?)?,
+        "speak" => {
+            let text = std.text.from_utf8_slice(data) ?? { fail invalid }
+            if text.trim().is_empty() || text.len() > 65536 { fail invalid }
+            let clip = services.TTSService.speak(text)?
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(clip.pcm)?
+        },
+        _ => fail invalid,
+    }
+}

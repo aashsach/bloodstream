@@ -21,10 +21,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libatomic1 libdigest-sha-perl
       - name: Install pinned Blood toolchain
@@ -64,7 +64,7 @@ jobs:
           uv run --no-project --python 3.12 --with-requirements dsp/requirements.txt python dsp/test_dsp.py
           uv run --no-project --python 3.12 --with opentelemetry-exporter-otlp-proto-http python ops/check_telemetry.py
       - if: matrix.target == 'linux-x86_64'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - if: matrix.target == 'linux-x86_64'
@@ -80,7 +80,7 @@ jobs:
           npm ci --prefix bridges/interop --ignore-scripts --no-audit
           uv run --project bridges --locked --extra webrtc --python 3.12 --with playwright python -m playwright install --with-deps chromium --only-shell
           bridges/interop/node_modules/.bin/playwright install chromium --only-shell
-          uv run --project bridges --locked --extra webrtc --python 3.12 --with playwright python -B -m unittest -v bridges.test_playground bridges.test_browser bridges.test_browser_realtime
+          uv run --project bridges --locked --extra webrtc --python 3.12 --with playwright python -B -m unittest -v bridges.test_playground bridges.test_browser bridges.test_browser_realtime bridges.test_gateway
       - if: matrix.target == 'linux-x86_64'
         name: Verify WebAssembly audio and agents in Node and Chromium
         run: |
@@ -96,7 +96,7 @@ jobs:
           cd wasm
           sha256sum bloodstream.wasm > bloodstream.wasm.sha256
       - if: matrix.target == 'linux-x86_64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bloodstream-wasm
           if-no-files-found: error
@@ -105,14 +105,14 @@ jobs:
             wasm/bloodstream.wasm.sha256
             wasm/THIRD_PARTY_NOTICES
       - if: matrix.target == 'linux-x86_64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bloodstream-sdk
           if-no-files-found: error
           path: sdk/*.tgz
       - name: Package executable
         run: sh ops/package.sh ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bloodstream-${{ matrix.target }}
           path: |
@@ -122,7 +122,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: docker build -t bloodstream:test .
@@ -134,11 +134,11 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           sparse-checkout: docs/releases
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
       - env:

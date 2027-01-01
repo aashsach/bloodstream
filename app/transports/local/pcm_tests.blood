@@ -67,6 +67,24 @@ test "PCM callback queue carries 10000 uneven blocks between threads" {
     }
 }
 
+test "AudioQueue requires non-null storage and enough room for each copy" {
+    provide { std.Unsafe, PcmMemory } {
+        assert queue_data(0, 1) == 0
+        let buffer = PcmMemory.allocate(1, 32 + PLAY_FRAME)
+        assert buffer != 0
+        defer PcmMemory.release(buffer)
+        std.ffi.MutPtr.from_raw<u32>(buffer).write(PLAY_FRAME.to_u32())
+        assert queue_data(buffer, PLAY_FRAME) == 0
+        std.ffi.MutPtr.from_raw<u64>(buffer + 8).write(buffer + 32)
+        assert queue_data(buffer, PLAY_FRAME) == buffer + 32
+        assert queue_data(buffer, PLAY_FRAME + 1) == 0
+        assert !fill_once(buffer, Vec.filled<u8>(PLAY_FRAME + 2, 1))
+        assert fill_once(buffer, [1, 0])
+        assert std.ffi.Ptr.from_raw<u32>(buffer + 16).read() == 2
+        assert std.ffi.Ptr.from_raw<u16>(buffer + 32).read() == 1
+    }
+}
+
 test "AudioToolbox render counts completed frames and rejects a short destination" {
     assert std.mem.size_of<StreamFormat>() == 40
     assert std.mem.size_of<VoiceDescription>() == 20
@@ -89,6 +107,11 @@ test "AudioToolbox render counts completed frames and rejects a short destinatio
             assert on_voice_output(ctx, 0, 0, 0, 2, list) == 0
             assert std.ffi.Ptr.from_raw<u32>(ctx + SCRATCH).read() == 0
             assert acquire(ctx + PLAYED) == 2
+            mono.write(MonoBuffer { channels: 2, bytes: 4, data: ctx + SCRATCH })
+            assert on_voice_output(ctx, 0, 0, 0, 2, list) == -50
+            assert acquire(ctx + FAILED) == 1
+            publish(ctx + FAILED, 0)
+            mono.write(MonoBuffer { bytes: 4, data: ctx + SCRATCH })
             assert on_voice_output(ctx, 0, 0, 0, 3, list) == -50
             assert acquire(ctx + FAILED) == 1
         }

@@ -49,7 +49,7 @@ node examples/wasm/interrupt.mjs  # Cancel a slow reply and start a new turn
 node examples/wasm/serve.mjs      # Open the interactive recording booth
 ```
 
-Visit [the recording booth](http://127.0.0.1:8080/examples/wasm/) after starting the server. Type a show title, record a take or type an intro, then retry or keep it. Audio stays on your device. The demo uses scripted replies. For real speech services, see the [voice assistant integration](examples/wasm/voice.ts) and [backend contracts](sdk/README.md#connect-live-speech-providers).
+Visit [the recording booth](http://127.0.0.1:8080/examples/wasm/) after starting the server. Type a show title, record a take or type an intro, then retry or keep it. Audio stays on your device. The demo uses scripted replies. For real speech services, see the [voice assistant integration](examples/wasm/voice.ts) and [local provider gateway](docs/providers.md#sdk-gateway).
 
 ### Conversation flows
 

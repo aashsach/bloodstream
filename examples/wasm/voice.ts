@@ -1,43 +1,20 @@
-// A browser voice assistant using your own same-origin provider endpoints.
-// See sdk/README.md for their request and response formats.
+// Browser voice assistant. Supply the local gateway access code at runtime.
 import {
-  Agent, Pipeline, SileroVAD, Speaker, startMicrophone,
-  type AgentOptions, type Runtime
+  Agent, Pipeline, ProviderGateway, SileroVAD, Speaker, startMicrophone,
+  type Runtime, type SpeechProviders
 } from "../../sdk/index.js";
 
-async function post(path: string, body: BodyInit, signal: AbortSignal, type = "application/json") {
-  const response = await fetch(path, {
-    method: "POST", body, signal, headers: {"Content-Type": type}
-  });
-  if (!response.ok) throw new Error(path + " returned " + response.status);
-  return response;
-}
-
-export function supportAgent(runtime: Runtime) {
-  const options: AgentOptions = {
+export function supportAgent(runtime: Runtime, token: string, providers: SpeechProviders = {}) {
+  const gateway = new ProviderGateway(runtime, {token});
+  return new Agent(runtime, {
     instructions: "Help visitors find a book. Ask one short question at a time.",
-    async stt(audio, {signal}) {
-      const response = await post("/api/transcribe", audio.pcm.slice().buffer, signal,
-        "application/octet-stream");
-      return response.text();
-    },
-    async model(request, {signal}) {
-      const response = await post("/api/chat", JSON.stringify(request), signal);
-      const {reply} = await response.json();
-      if (typeof reply !== "string") throw new Error("Expected a chat reply");
-      return reply;
-    },
-    async tts(text, {signal}) {
-      const response = await post("/api/speak", JSON.stringify({text}), signal);
-      return {type: "audio", rate: 24000, pcm: new Int16Array(await response.arrayBuffer())};
-    }
-  };
-  return new Agent(runtime, options);
+    ...gateway.providers(providers)
+  });
 }
 
 // Call from a click handler. Call the returned stop function on hangup.
-export async function startVoice(runtime: Runtime, onError: (error: unknown) => void) {
-  const agent = supportAgent(runtime);
+export async function startVoice(runtime: Runtime, token: string, onError: (error: unknown) => void, providers: SpeechProviders = {}) {
+  const agent = supportAgent(runtime, token, providers);
   const speaker = new Speaker();
   const replies = new Pipeline([
     agent.process,

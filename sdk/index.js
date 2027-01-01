@@ -1,6 +1,7 @@
 // Browser and Node host. No borrowed view into Wasm memory survives a callback.
 import { validateAudio } from "./pipeline.js";
 export * from "./pipeline.js";
+export * from "./providers.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });

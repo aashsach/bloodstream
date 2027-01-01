@@ -28,7 +28,7 @@ pub fn count_words(data: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
-pub fn print_counts() -> u8 needs { std.os.Libc } {
+pub fn print_counts() -> u8 needs { std.sys.Stdio } {
     let input = std.bytes.Bytes.with_capacity(64)
     input.push_str("GET /a\nPUT /b\n")
     input.push_byte(255)
@@ -37,13 +37,10 @@ pub fn print_counts() -> u8 needs { std.os.Libc } {
     input.push_str("X /e\n")
     let out = std.bytes.Bytes.with_capacity(64)
     count_words(input, mut out)
-    let ok = try { std.os.write_raw_all(1, out)?; true } catch { std.os.Errno { code: _ } => false }
-    if ok { 0 } else { 1 }
+    try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
 }
 
-/// As a package's program, this needs `ffi: Ffi {}` in `package.blood`, because `std.os.Libc` is raw
-/// C access.
-pub fn main() -> u8 needs { std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Stdio } {
     print_counts()
 }
 

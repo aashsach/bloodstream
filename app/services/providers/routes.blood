@@ -44,10 +44,11 @@ priv fn endpoint(name: str, defaults: Defaults) -> Endpoint
     service
 }
 
-pub fn select(move config: Config) -> Config
+pub fn select(move config: Config, operation: str = "") -> Config
     needs { std.sys.Env, std.sys.Stdio } fails { services.Failure } {
-    check_config(config.base, config.key)?
-    let input: Recognition = match option("BLOODSTREAM_STT", "openai") {
+    if operation.is_empty() || operation == "chat" { check_config(config.base, config.key)? }
+    let stt = if operation.is_empty() || operation == "transcribe" { option("BLOODSTREAM_STT", "openai") } else { "openai" }
+    let input: Recognition = match stt {
         "openai" => .OpenAI,
         "deepgram" => .Deepgram(endpoint("DEEPGRAM", Defaults {
             base: "https://api.deepgram.com/v1", model: "nova-3", voice: "",
@@ -57,7 +58,8 @@ pub fn select(move config: Config) -> Config
             fail services.Failure { reason: "invalid STT provider" }
         },
     }
-    let output: Synthesis = match option("BLOODSTREAM_TTS", "openai") {
+    let tts = if operation.is_empty() || operation == "speak" { option("BLOODSTREAM_TTS", "openai") } else { "openai" }
+    let output: Synthesis = match tts {
         "openai" => .OpenAI,
         "elevenlabs" => .ElevenLabs(endpoint("ELEVENLABS", Defaults {
             base: "https://api.elevenlabs.io/v1", model: "eleven_flash_v2_5", voice: "JBFqnCBsd6RMkjVDRZzb",

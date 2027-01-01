@@ -118,15 +118,44 @@ try {
 
 ## Connect live speech providers
 
-The [TypeScript voice example](https://github.com/aashsach/bloodstream/blob/main/examples/wasm/voice.ts) connects microphone capture, Silero, three host callbacks and speaker playback. Call `const stop = await startVoice(runtime, console.error)` from a button click and `await stop()` on hangup. Use headphones. Audio and text leave the device when you connect these endpoints.
+Start the [local gateway](https://github.com/aashsach/bloodstream/blob/main/docs/providers.md#sdk-gateway) with the relevant provider keys. Pass its access code as `token` in your app. Live requests send audio and text to providers and can incur charges.
 
-Implement these same-origin POST routes in your own backend and keep provider keys there. These are example contracts. The recording booth server only serves static files.
+```js
+import { ProviderGateway } from "@aashsach/bloodstream";
 
-| Route | Request | Response |
-| --- | --- | --- |
-| `/api/transcribe` | 16 kHz raw mono PCM16LE | Plain text transcript |
-| `/api/chat` | JSON model request | JSON object with a string `reply` |
-| `/api/speak` | JSON object with a string `text` | 24 kHz raw mono PCM16LE |
+const gateway = new ProviderGateway(runtime, {token});
+const agent = new Agent(runtime, {
+  instructions: "Help visitors find a book.",
+  ...gateway.providers({stt: "deepgram", tts: "cartesia"})
+});
+```
+
+Use `gateway.providers()` for OpenAI at all three stages. Recognition supports OpenAI and Deepgram. Synthesis supports OpenAI, ElevenLabs and Cartesia. You can also use any returned callback independently. The [TypeScript voice example](https://github.com/aashsach/bloodstream/blob/main/examples/wasm/voice.ts) connects these callbacks to Silero, microphone capture and speaker playback. From a click handler call `const stop = await startVoice(runtime, token, console.error)`. Call `await stop()` on hangup.
+
+For live transcription, open a separate stream and feed each 20 ms microphone frame as it arrives. Replace the on-screen interim text with each update. Append only final results to the permanent transcript. Each event also exposes `speechFinal` and a `words` array with times in seconds and confidence scores.
+
+```js
+import { startMicrophone } from "@aashsach/bloodstream";
+
+const live = await gateway.deepgramLive({
+  onTranscript: ({text, final}) => console.log(final ? "final" : "interim", text)
+});
+try {
+  const stop = await startMicrophone(frame => live.push(frame), {onError: () => live.close()});
+  try {
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  } finally {
+    await stop();
+  }
+  const transcript = await live.finish();
+  if (transcript) console.log(await agent.turn(transcript));
+} finally {
+  live.close();
+  agent.close();
+}
+```
+
+Passing a transcript to `agent.turn` skips buffered recognition. Live streams accept up to 60 seconds of audio. Pass an AbortSignal to `deepgramLive` or call `close()` to cancel.
 
 ## Cancellation and limits
 

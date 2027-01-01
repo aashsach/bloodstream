@@ -9,6 +9,7 @@ const routes = new Map([
   ["/examples/wasm/booth.css", ["booth.css", "text/css"]],
   ["/examples/wasm/browser.mjs", ["browser.mjs", "text/javascript"]],
   ["/examples/wasm/booth.mjs", ["booth.mjs", "text/javascript"]],
+  ["/sdk/providers.js", ["../../sdk/providers.js", "text/javascript"]],
   ["/sdk/index.js", ["../../sdk/index.js", "text/javascript"]],
   ["/sdk/pipeline.js", ["../../sdk/pipeline.js", "text/javascript"]],
   ["/wasm/bloodstream.wasm", ["../../wasm/bloodstream.wasm", "application/wasm"]]

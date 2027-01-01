@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bloodstream Security Scan"
+  short_description: "Run and review Blood scanner findings"
+  default_prompt: "Use $bloodscan to verify the current Bloodstream changes and explain remaining findings."

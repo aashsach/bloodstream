@@ -16,9 +16,11 @@ priv const CONTEXT_SIZE: u64 = SCRATCH + PLAY_FRAME
 priv fn mic_ring(ctx: u64) -> Ring { Ring { base: ctx + INPUT } }
 priv fn speaker_ring(ctx: u64) -> Ring { Ring { base: ctx + OUTPUT } }
 
-// The 64-bit AudioQueueBuffer has mAudioData at byte 8, mAudioDataByteSize at
-// 16 and mUserData at 24. Only the latter two fields are writable.
-priv fn queue_data(buffer: u64) -> u64 needs { std.Unsafe } {
+// AudioToolbox lends an allocated 64-bit AudioQueueBuffer until enqueue.
+// Capacity (offset 0) and data (8) belong to the queue. We update only
+// byte size (16) and user data (24). Check capacity before any PCM copy.
+priv fn queue_data(buffer: u64, required: u64) -> u64 needs { std.Unsafe } {
+    if buffer == 0 || std.ffi.Ptr.from_raw<u32>(buffer).read().to_u64() < required { return 0 }
     std.ffi.Ptr.from_raw<u64>(buffer + 8).read()
 }
 priv fn queue_size(buffer: u64, bytes: u32) needs { std.Unsafe } {
@@ -30,20 +32,33 @@ priv fn queue_size(buffer: u64, bytes: u32) needs { std.Unsafe } {
 priv fn on_mic(ctx: u64, queue: u64, buffer: u64, _stamp: u64, _count: u32, _packets: u64) {
     provide { std.Unsafe, PcmMemory, Toolbox } {
         if acquire(ctx + CLOSING) != 0 { return }
+        if buffer == 0 { publish(ctx + FAILED, 1); return }
         let n = std.ffi.Ptr.from_raw<u32>(buffer + 16).read().to_u64()
-        if n > MIC_FRAME || n % 2 != 0 || (n != 0 && !pcm_push(mic_ring(ctx), queue_data(buffer), n)) ||
+        let data = queue_data(buffer, n)
+        if data == 0 || n > MIC_FRAME || n % 2 != 0 || (n != 0 && !pcm_push(mic_ring(ctx), data, n)) ||
             Toolbox.enqueue(queue, buffer, 0, 0) != 0 { publish(ctx + FAILED, 1) }
     }
 }
 
 priv fn refill(ctx: u64, queue: u64, buffer: u64, first: bool)
     needs { std.Unsafe, PcmMemory, Toolbox } {
+    let data = queue_data(buffer, PLAY_FRAME)
+    if data == 0 { publish(ctx + FAILED, 1); return }
     // Track only real audio returned by the device, excluding zero padding.
     let sent = std.ffi.MutPtr.from_raw<u64>(buffer + 24)
     if !first { publish(ctx + PLAYED, acquire(ctx + PLAYED) + sent.read()) }
-    sent.write(pcm_render(speaker_ring(ctx), 0, queue_data(buffer), PLAY_FRAME))
+    sent.write(pcm_render(speaker_ring(ctx), 0, data, PLAY_FRAME))
     queue_size(buffer, PLAY_FRAME.to_u32())
     if Toolbox.enqueue(queue, buffer, 0, 0) != 0 { publish(ctx + FAILED, 1) }
+}
+
+// One-shot playback owns the newly allocated queue buffer until enqueue.
+priv fn fill_once(buffer: u64, bytes: [u8]) -> bool needs { std.Unsafe, PcmMemory } {
+    let data = queue_data(buffer, bytes.len())
+    if data == 0 { return false }
+    let _copy = PcmMemory.put(data, bytes, bytes.len())
+    queue_size(buffer, bytes.len().to_u32())
+    true
 }
 
 @target(os: "macos")
@@ -70,7 +85,7 @@ priv fn on_voice_input(ctx: u64, flags: u64, stamp: u64, bus: u32, frames: u32, 
         if frames.to_u64() > CAPACITY / 2 { publish(ctx + FAILED, 1); return -50 }
         let mono = MonoBuffer { bytes: frames * 2 }
         let status = Toolbox.render(acquire(ctx + VOICE), flags, stamp, bus, frames, mut mono)
-        if status != 0 || mono.data == 0 || mono.bytes != frames * 2 ||
+        if status != 0 || mono.count != 1 || mono.channels != 1 || mono.data == 0 || mono.bytes != frames * 2 ||
             !pcm_push(mic_ring(ctx), mono.data, mono.bytes.to_u64()) { publish(ctx + FAILED, 1) }
         status
     }
@@ -82,8 +97,10 @@ priv fn on_voice_output(ctx: u64, _flags: u64, _stamp: u64, _bus: u32, frames: u
     provide { std.Unsafe, PcmMemory } {
         if frames == 0 { return 0 }
         if list == 0 || frames.to_u64() > CAPACITY / 2 { publish(ctx + FAILED, 1); return -50 }
+        // The render callback borrows one mono AudioBufferList. Only the
+        // byte count and the validated span of sample memory are writable.
         let mono = std.ffi.Ptr.from_raw<MonoBuffer>(list).read()
-        if mono.count != 1 || mono.data == 0 || mono.bytes < frames * 2 {
+        if mono.count != 1 || mono.channels != 1 || mono.data == 0 || mono.bytes < frames * 2 {
             publish(ctx + FAILED, 1)
             return -50
         }

@@ -14,6 +14,8 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "providers.js",
+    "providers.d.ts",
     "pipeline.js",
     "pipeline.d.ts",
     "AUDIO.md",

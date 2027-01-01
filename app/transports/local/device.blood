@@ -179,8 +179,7 @@ priv fn play_once(bytes: [u8], rate: u32) -> i32 needs { Hardware, std.Unsafe, s
         let buffer = 0u64
         code = Toolbox.buffer(queue, bytes.len().to_u32(), mut buffer)
         if code != 0 { return code }
-        let _copy = PcmMemory.put(queue_data(buffer), bytes, bytes.len())
-        queue_size(buffer, bytes.len().to_u32())
+        if !fill_once(buffer, bytes) { return -1 }
         code = Toolbox.enqueue(queue, buffer, 0, 0)
         if code == 0 { code = Toolbox.start(queue, 0) }
         if code == 0 { code = Toolbox.stop(queue, 0) }
