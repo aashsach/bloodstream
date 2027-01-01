@@ -1,1 +1,16 @@
-Package { name: "voicecore", version: "0.4.0", caps: [.Scheduler] }
+Package {
+    name: "voicecore"
+    version: "0.4.0"
+    caps: [.Scheduler]
+    deps: [
+        Dep {
+            name: "silero"
+            source: .Git {
+                url: "https://github.com/Heman10x-NGU/silero.blood.git"
+                rev: "15049a944f54b8d26000aa54acb373766fb49d1b"
+                path: "silero"
+            }
+            caps: []
+        }
+    ]
+}

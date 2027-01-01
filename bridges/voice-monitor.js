@@ -5,6 +5,7 @@ class VoiceMonitor extends AudioWorkletProcessor {
     super();
     this.api = new WebAssembly.Instance(processorOptions.module).exports;
     this.api.__wasm_call_ctors?.();
+    this.silero = processorOptions.silero;
     // Collect 20 ms at the context rate, independently of render quantum size.
     this.size = sampleRate / 50;
     this.input = this.api.blood_alloc(this.size * 2, 16) >>> 0;
@@ -27,7 +28,7 @@ class VoiceMonitor extends AudioWorkletProcessor {
 
   reset() {
     if (this.handle) this.api.vad_drop(this.handle);
-    this.handle = this.api.vad_new(600, 25);
+    this.handle = this.silero ? this.api.vad_silero_new(500, 25) : this.api.vad_new(600, 25);
     if (!this.handle) throw Error("Cannot create speech detector");
     this.used = 0;
     this.speaking = null;

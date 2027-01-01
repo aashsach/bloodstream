@@ -11,4 +11,4 @@ if [ -z "${BLOOD_WASM_LD:-}" ] && ! command -v wasm-ld >/dev/null 2>&1; then
     fi
 fi
 
-exec blood build --offline --release --emit cdylib --target wasm32-unknown-unknown -o bloodstream.wasm
+exec blood build --release --emit cdylib --target wasm32-unknown-unknown -o bloodstream.wasm

@@ -14,13 +14,13 @@ priv fn client(c: Config) -> http.WsClient needs { std.sys.Random } fails { serv
     http.WsClient.connect(host, path(c), nonce, [("Authorization", "Bearer ${c.key}")], .None, http.WsClientConfig {})?
 }
 
-priv fn capture(mut ws: http.WsClient, mut vad: audio.Vad, transcribe: bool, clip: frames.Audio, detector: local.Detector)
-    needs { std.sys.Random, local.Silero } fails { services.Failure, http.WsError } {
+priv fn capture(mut ws: http.WsClient, mut vad: audio.Vad, transcribe: bool, clip: frames.Audio)
+    needs { std.sys.Random } fails { services.Failure, http.WsError } {
     if !transcribe {
         ws.send_text(append_audio(clip)?, mask()?)?
         return
     }
-    match detector.classify(mut vad, clip)? {
+    match vad.push(clip)? {
         .Quiet => (),
         .Start(data) => ws.send_text(append_audio(data)?, mask()?)?,
         .Speech(data) => ws.send_text(append_audio(data)?, mask()?)?,
@@ -54,10 +54,9 @@ priv fn EchoGuard.filter(g: EchoGuard, clip: frames.Audio, now: u64) -> frames.A
 }
 
 priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls, local.Duplex, local.Silero }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls, local.Duplex }
     fails { services.Failure, http.WsError } {
     let mode = options.mode
-    if options.detector is .Silero(_) { local.Silero.reset() }
     let simulated = c.port != 0
     let ws = client(c)?
     let .Some(socket) = connect(c.port)? else { return false }
@@ -68,6 +67,7 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
     let s = Session { life: runtime.Agent.new() }
     defer { s.life.close() }
     let vad = audio.Vad.new(c.threshold, c.silence)
+    if options.silero_threshold > 0 { let _ = vad.enable_silero(options.silero_threshold) }
     let start = std.sys.Clock.now()
     s.life.arm("open", start, 10000000000)?
     s.life.arm("idle", start, 45000000000)?
@@ -150,12 +150,12 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
                     if now >= next {
                         let level: u8 = if tick % 50 < 6 { 9 } else { 0 }
                         let clip = frames.Audio { pcm: Vec.filled<u8>(640, level) }
-                        capture(mut ws, mut vad, c.transcribe, guard.filter(clip, now), options.detector)?
+                        capture(mut ws, mut vad, c.transcribe, guard.filter(clip, now))?
                         tick += 1
                         next = now + 20000000
                     }
                 } else if local.read()? is .Some(clip) {
-                    capture(mut ws, mut vad, c.transcribe, guard.filter(clip, now), options.detector)?
+                    capture(mut ws, mut vad, c.transcribe, guard.filter(clip, now))?
                 }
             }
         }
@@ -169,7 +169,7 @@ priv fn attempt(c: Config, options: Options, mut completed: u64) -> bool
 
 @derive(Copy)
 pub struct Options {
-    detector: local.Detector = .Energy
+    silero_threshold: u64 = 0
     transcribe: bool = false
     simulate: bool = false
     mode: AudioMode = .Voice
@@ -177,7 +177,7 @@ pub struct Options {
 
 /// Run until Ctrl-C or the turn limit. Simulation uses only synthetic
 /// audio and a dummy key on loopback, and never opens a local device.
-pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls, local.Duplex, local.Silero } fails { services.Failure } {
+pub fn run(options: Options) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls, local.Duplex } fails { services.Failure } {
     try {
         let c = config(options.transcribe, options.simulate)?
         let completed = 0u64

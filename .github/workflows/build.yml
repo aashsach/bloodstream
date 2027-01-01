@@ -47,13 +47,10 @@ jobs:
             echo "Unexpected libcurl runtime dependency"
             exit 1
           fi
-      - if: matrix.target != 'linux-arm64'
-        name: Verify native Silero on synthetic audio
+      - name: Verify native Silero on synthetic audio
         run: |
-          sh ops/install-silero.sh "$RUNNER_TEMP/silero"
-          BLOOD_NO_VERDICT_CACHE=1 BLOODSTREAM_TEST_SILERO_DIR="$RUNNER_TEMP/silero" \
-            BLOODSTREAM_TEST_SILERO_PCM="$RUNNER_TEMP/vowel.pcm" blood test -k 'Silero vowel'
-          BLOODSTREAM_SILERO_DIR="$RUNNER_TEMP/silero" ./bloodstream local-mock --simulate --silero < "$RUNNER_TEMP/vowel.pcm" | grep -Fx 'completed=1'
+          BLOOD_NO_VERDICT_CACHE=1 BLOODSTREAM_TEST_SILERO_PCM="$RUNNER_TEMP/vowel.pcm" blood test -k 'Silero vowel'
+          ./bloodstream local-mock --simulate --silero < "$RUNNER_TEMP/vowel.pcm" | grep -Fx 'completed=1'
       - name: Verify streaming, authentication and provider protocols
         run: |
           for suite in sessions streaming providers realtime flows runtime mixed readiness; do
@@ -84,6 +81,7 @@ jobs:
         name: Verify WebAssembly audio and agents in Node and Chromium
         run: |
           node wasm/check.mjs --chromium
+          cp THIRD_PARTY_NOTICES wasm/
           cd wasm
           sha256sum bloodstream.wasm > bloodstream.wasm.sha256
       - if: matrix.target == 'linux-x86_64'
@@ -94,6 +92,7 @@ jobs:
           path: |
             wasm/bloodstream.wasm
             wasm/bloodstream.wasm.sha256
+            wasm/THIRD_PARTY_NOTICES
       - name: Package executable
         run: sh ops/package.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -137,4 +136,4 @@ jobs:
           if [[ -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
             notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Bloodstream $GITHUB_REF_NAME" "${notes[@]}" ./*.tar.gz ./bloodstream.wasm ./*.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Bloodstream $GITHUB_REF_NAME" "${notes[@]}" ./*.tar.gz ./bloodstream.wasm ./THIRD_PARTY_NOTICES ./*.sha256

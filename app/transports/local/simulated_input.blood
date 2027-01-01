@@ -1,0 +1,20 @@
+namespace local
+
+/// Raw PCM on stdin in headless local-mock mode. Flush the last detected
+/// utterance and give the simulated playback queue time to drain.
+pub fn simulated_input(silence: u64) -> Vec<frames.Audio>
+    needs { std.sys.Stdio } fails { std.sys.IoError, services.Failure } {
+    let data = std.sys.Stdio.read_all_bytes(audio.MAX_INPUT + 1)?
+    if data.is_empty() || data.len() > audio.MAX_INPUT || data.len() % 640 != 0 || silence > 500 {
+        fail services.Failure { reason: "Expected 20 ms blocks of 16 kHz mono PCM16 on stdin, up to 60 seconds" }
+    }
+    let input: Vec<frames.Audio> = []
+    for i in 0..data.len() / 640 {
+        let start = i * 640
+        input.push(frames.Audio { pcm: data.view_of()[start..start + 640].to_vec() })
+    }
+    for _ in 0..silence + 50 {
+        input.push(frames.Audio { pcm: Vec.filled<u8>(640, 0) })
+    }
+    input
+}

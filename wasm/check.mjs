@@ -45,6 +45,35 @@ function check(bytes) {
   }
   expect(push(c) === 2, "speech continues after segment limit");
   expect(e.vad_drop(b) && e.vad_drop(c), "release remaining streams");
+
+  expect(!e.vad_silero_new(0, 25) && !e.vad_silero_new(1001, 25) &&
+    !e.vad_silero_new(500, 0) && !e.vad_silero_new(500, 501), "Silero settings");
+  const voice = e.vad_silero_new(500, 25);
+  const quiet = e.vad_silero_new(500, 25);
+  expect(voice && quiet && e.vad_push(voice, output, 638) === -1, "Silero frame length");
+  // A synthetic vowel with changing pitch and two bands of harmonics.
+  let phase = 0;
+  const transitions = [];
+  for (let n = 0; n < 110; n++) {
+    const pcm = frame();
+    pcm.fill(0);
+    for (let i = 0; n < 32 && i < pcm.length; i++) {
+      const t = (n * 320 + i) / 16000;
+      const hz = 110 + 10 * Math.sin(7 * t) + 16 * t;
+      phase += 2 * Math.PI * hz / 16000;
+      let value = 0;
+      for (const k of [1, 5, 6, 7, 10, 11, 12, 13]) {
+        value += Math.sin(k * phase) / Math.sqrt(k);
+      }
+      pcm[i] = value * 0.06 * (1 - Math.cos(8 * Math.PI * t)) * 32767;
+    }
+    const event = push(voice);
+    if (event !== transitions.at(-1)) transitions.push(event);
+    frame().fill(900);
+    expect(push(quiet) === 0, "Silero rejects constant energy on a separate stream");
+  }
+  expect(transitions.join() === "0,1,2,3,0", "Silero vowel onset and release");
+  expect(e.vad_drop(voice) && e.vad_drop(quiet) && push(voice) === -1, "Silero release");
   e.blood_free(output, 640);
   e.blood_free(input, 1920);
 

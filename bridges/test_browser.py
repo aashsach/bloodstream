@@ -146,8 +146,22 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await page.wait_for_function(
             "oldSession.context.state === 'closed' && oldSession.detector === null"
         )
+        await self.button("Audio settings")
+        await page.get_by_label("Silero for local speech detection").check()
+        await self.button("Done")
         await self.button("Start call")
         await page.get_by_text("Connected", exact=True).wait_for()
+        await state("Quiet")
+        # The same tone triggers the server's RMS detector while Silero stays quiet.
+        await page.evaluate("""() => {
+            window.localEvents = [];
+            session.detector.port.addEventListener("message", e => localEvents.push(e.data));
+            tone.gain.value = .35;
+        }""")
+        await page.get_by_text("Speech detected").wait_for()
+        await page.evaluate("tone.gain.value = 0")
+        await page.get_by_text("Hello from Bloodstream.", exact=True).wait_for()
+        self.assertNotIn(True, await page.evaluate("localEvents"))
         await state("Quiet")
         await self.button("Hang up")
         await state("Ready")

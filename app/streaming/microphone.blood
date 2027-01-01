@@ -18,11 +18,11 @@ pub fn Session.listen(mut s: Session, event: audio.Event) -> bool
     false
 }
 
-pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64, detector: local.Detector = .Energy)
-    needs { local.Duplex, local.Silero, openai.Transport, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll,
+pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64)
+    needs { local.Duplex, openai.Transport, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll,
         std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls }
     fails { services.Failure, std.sys.IoError } {
-    if s.scripted { return capture(mut s, mut vad, limit, detector)? }
+    if s.scripted { return capture(mut s, mut vad, limit)? }
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     let wake = poll.waker(std.sys.WAKE_TOKEN)?
@@ -30,12 +30,12 @@ pub fn microphone(mut s: Session, mut vad: audio.Vad, limit: u64, detector: loca
     scope {
         let worker = fork { provide { http.DnsLookup, http.HostLookup.Cached(30000000000) } { openai.network(wake)? } }
         defer std.tasks.Task.cancel(move worker)
-        capture(mut s, mut vad, limit, detector)?
+        capture(mut s, mut vad, limit)?
     }
 }
 
-priv fn capture(mut s: Session, mut vad: audio.Vad, limit: u64, detector: local.Detector = .Energy)
-    needs { local.Duplex, local.Silero, openai.Transport, std.sys.Clock, std.sys.Stdio } fails { services.Failure } {
+priv fn capture(mut s: Session, mut vad: audio.Vad, limit: u64)
+    needs { local.Duplex, openai.Transport, std.sys.Clock, std.sys.Stdio } fails { services.Failure } {
     local.open()?
     defer local.close()
     defer s.reset()
@@ -43,7 +43,7 @@ priv fn capture(mut s: Session, mut vad: audio.Vad, limit: u64, detector: local.
     while !local.stopping() {
         let input = local.read()?
         if input is .Some(clip) {
-            let event = detector.classify(mut vad, clip)?
+            let event = vad.push(clip)?
             if event is .Start(_) && s.turn.active { local.interrupt()? }
             if s.listen(event)? { std.sys.Stdio.eprintln("interrupted") }
         }
@@ -53,8 +53,7 @@ priv fn capture(mut s: Session, mut vad: audio.Vad, limit: u64, detector: local.
             services.Failure { reason } => {
                 local.interrupt()?
                 s.reset()
-                if detector is .Silero(_) { local.Silero.reset() }
-                vad = audio.Vad.new(vad.threshold, vad.end_frames)
+                vad.reset()
                 std.sys.Stdio.eprintln("provider error: $reason")
                 if reason.contains("authentication") { fail services.Failure { reason } }
                 continue

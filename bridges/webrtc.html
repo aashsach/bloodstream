@@ -240,6 +240,7 @@ input {width: 20px; height: 20px; accent-color: var(--red)}
   <label class="row">Echo cancellation<input type="checkbox" id="echoCancellation" checked></label>
   <label class="row">Noise suppression<input type="checkbox" id="noiseSuppression" checked></label>
   <label class="row">Automatic gain<input type="checkbox" id="autoGainControl" checked></label>
+  <label class="row">Silero for local speech detection<input type="checkbox" id="silero" disabled></label>
 </dialog>
 <audio autoplay playsinline></audio>
 <script>
@@ -470,6 +471,8 @@ function localStatus(state, rate = 0) {
 const detector = (async () => {
   try {
     const module = await WebAssembly.compileStreaming(fetch("/bloodstream.wasm", {redirect: "error"}));
+    $("silero").disabled = !window.AudioWorkletNode ||
+      !WebAssembly.Module.exports(module).some(e => e.name === "vad_silero_new");
     localStatus(window.AudioWorkletNode ? "Ready" : "Unavailable");
     return module;
   } catch {
@@ -500,7 +503,7 @@ async function listenLocally(s, source) {
     if (session !== s) return;
     const node = s.detector = new AudioWorkletNode(s.context, "voice-monitor", {
       channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0,
-      processorOptions: {module}
+      processorOptions: {module, silero: s.silero}
     });
     node.onprocessorerror = unavailable;
     node.port.onmessage = ({data}) => {
@@ -624,8 +627,12 @@ async function start() {
     s.context = new AudioContext();
     await s.context.resume();
     if (session !== s) return;
-    const constraints = {};
-    document.querySelectorAll("dialog input").forEach(input => constraints[input.id] = input.checked);
+    s.silero = !$("silero").disabled && $("silero").checked;
+    const constraints = {
+      echoCancellation: $("echoCancellation").checked,
+      noiseSuppression: $("noiseSuppression").checked,
+      autoGainControl: $("autoGainControl").checked
+    };
     const stream = await navigator.mediaDevices.getUserMedia({audio: constraints});
     if (session !== s) return stream.getTracks().forEach(track => track.stop());
     s.stream = stream;

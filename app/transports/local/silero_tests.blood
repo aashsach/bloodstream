@@ -26,30 +26,23 @@ priv fn vowel() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move pcm)
 }
 
-test "Silero vowel has a high speech score, quiet tail and reproducible reset" {
-    provide { std.sys.Host, std.Unsafe, Silero.Live } {
-        let .Some(root) = std.sys.Env.var("BLOODSTREAM_TEST_SILERO_DIR") else {
-            std.r#test.skip("set BLOODSTREAM_TEST_SILERO_DIR to the installed native model")
-            return
-        }
+test "Silero vowel produces one complete turn before and after reset" {
+    provide { std.sys.Host } {
         let pcm = vowel()
-        assert Silero.open(root) == 0
-        assert Silero.open(root) == -1
-        assert Silero.score(b"") == -1
+        let vad = audio.Vad.new(600, 25)
+        assert vad.enable_silero(500)
         for _ in 0..2u64 {
-            let peak: i32 = 0
-            let score: i32 = 0
+            let starts = 0u64
+            let ends = 0u64
             for n in 0..110u64 {
-                score = Silero.score(pcm.view_of()[n * 640..(n + 1) * 640])
-                assert score >= 0 && score <= 1000
-                if n == 0 { assert score == 0 }
-                if n < 32 && score > peak { peak = score }
+                let clip = frames.Audio { pcm: pcm.view_of()[n * 640..(n + 1) * 640].to_vec() }
+                let event = vad.push(clip)?
+                if event is .Start(_) { assert n < 32; starts += 1 }
+                if event is .End(_) { assert n >= 32; ends += 1 }
             }
-            assert peak > 700 && score < 100
-            Silero.reset()
+            assert starts == 1 && ends == 1
+            vad.reset()
         }
-        Silero.close()
-        assert Silero.score(pcm.view_of()[..640]) == -1
         if std.sys.Env.var("BLOODSTREAM_TEST_SILERO_PCM") is .Some(path) {
             std.sys.Fs.write(path, pcm)?
         }

@@ -38,6 +38,14 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "silero"
+      url: "https://github.com/Heman10x-NGU/silero.blood.git"
+      version: "0.1.0"
+      commit: "15049a944f54b8d26000aa54acb373766fb49d1b"
+      hash: "blake3:49b70533a6bb192aada3cfa30e30550f6c53b9800e1ec4461616eed65c81d5e1"
+      path: "silero"
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

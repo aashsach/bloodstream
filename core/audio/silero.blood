@@ -1,0 +1,79 @@
+namespace audio
+
+/// Convert 20 ms PCM16 frames to consecutive 32 ms Silero windows. Retain
+/// the last decision between windows so turn timing stays on the 20 ms clock.
+priv struct SileroWindow {
+    model: silero.Vad = silero.Vad.new()
+    pcm: [u8; 1024] = [0; 1024]
+    used: u64 = 0
+    score: u64 = 0
+    threshold: u64
+}
+
+priv fn SileroWindow.detect(mut w: SileroWindow, data: [u8]) -> bool {
+    for byte in data {
+        w.pcm[w.used] = byte
+        w.used += 1
+        if w.used == 1024 {
+            w.score = (w.model.step_i16(w.pcm) * 1000.0 + 0.5).to_u64()
+            w.used = 0
+        }
+    }
+    w.score >= w.threshold
+}
+
+/// Threshold is in thousandths. Energy-only streams allocate no model state.
+pub fn Vad.enable_silero(mut v: Vad, threshold: u64) -> bool {
+    if threshold == 0 || threshold > 1000 { return false }
+    v.neural = .Some(Box.new(SileroWindow { threshold }))
+    true
+}
+
+priv fn classify_frame(mut v: Vad, data: [u8]) -> bool {
+    let .Some(model) = v.neural.take() else { return speech(data, v.threshold) }
+    let state = model.view_of_mut()
+    let voiced = state[0].detect(data)
+    v.neural = .Some(move model)
+    voiced
+}
+
+pub fn Vad.reset(mut v: Vad) {
+    let fresh = Vad { threshold: v.threshold, start_frames: v.start_frames, end_frames: v.end_frames, pre_frames: v.pre_frames }
+    if v.neural is .Some(model) { let _ = fresh.enable_silero(model.view().threshold) }
+    v = move fresh
+}
+
+test "Silero preserves every sample and holds the last score across 20 ms frames" {
+    let w = SileroWindow { threshold: 500 }
+    let reference = silero.Vad.new()
+    let pcm = std.bytes.Bytes.with_capacity(5120)
+    for i in 0..2560u64 { pcm.push_u16_le(((i * 7919) % 65536).to_u16()) }
+    let expected = 0u64
+    let consumed = 0u64
+    for n in 1..=8u64 {
+        let end = n * 640
+        if end - consumed >= 1024 {
+            expected = (reference.step_i16(pcm.view_of()[consumed..consumed + 1024]) * 1000.0 + 0.5).to_u64()
+            consumed += 1024
+        }
+        assert w.detect(pcm.view_of()[end - 640..end]) == (expected >= 500)
+        assert w.score == expected && w.used == end - consumed
+        for i in 0..w.used { assert w.pcm[i] == pcm.byte(consumed + i) }
+    }
+    assert consumed == 5120
+}
+
+test "Silero bounds thresholds and isolates partial windows across streams and resets" {
+    let a = Vad.new(1, 25)
+    let b = Vad.new(1, 25)
+    assert !a.enable_silero(0) && !a.enable_silero(1001)
+    assert a.enable_silero(1) && b.enable_silero(1000)
+    let clip = frames.Audio { pcm: Vec.filled<u8>(640, 1) }
+    assert a.push(clip)? == .Quiet
+    if a.neural is .Some(model) { assert model.view().used == 640 } else { assert false }
+    a.reset()
+    if a.neural is .Some(model) {
+        assert model.view().used == 0 && model.view().threshold == 1
+    } else { assert false }
+    for _ in 0..10u64 { assert b.push(clip)? == .Quiet }
+}

@@ -4,7 +4,20 @@ namespace voicewasm
 @export("vad_new")
 pub fn vad_new(threshold: u32, end_frames: u32) -> u64 {
     if threshold == 0 || threshold > 32768 || end_frames == 0 || end_frames > 500 { return 0 }
-    match std.hot.try_box_new(audio.Vad.new(threshold.to_u64(), end_frames.to_u64())) {
+    store_vad(audio.Vad.new(threshold.to_u64(), end_frames.to_u64()))
+}
+
+/// Same stream lifecycle as vad_new, with probability in thousandths.
+@export("vad_silero_new")
+pub fn vad_silero_new(threshold: u32, end_frames: u32) -> u64 {
+    if end_frames == 0 || end_frames > 500 { return 0 }
+    let vad = audio.Vad.new(600, end_frames.to_u64())
+    if !vad.enable_silero(threshold.to_u64()) { return 0 }
+    store_vad(move vad)
+}
+
+priv fn store_vad(move vad: audio.Vad) -> u64 {
+    match std.hot.try_box_new(move vad) {
         .Ok(handle) => handle
         .Err(_) => 0
     }

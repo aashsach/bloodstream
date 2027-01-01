@@ -14,6 +14,7 @@ pub struct Vad {
     start_frames: u64 = 3
     end_frames: u64 = 25
     pre_frames: u64 = 10
+    priv neural: Option<Box<SileroWindow>> = .None
     priv pre: std.bytes.Bytes = std.bytes.Bytes.new()
     priv loud: u64 = 0
     priv quiet: u64 = 0
@@ -39,7 +40,7 @@ pub fn Vad.push(mut v: Vad, clip: frames.Audio, decision: Option<bool> = .None) 
        v.start_frames > 100 || v.end_frames == 0 || v.end_frames > 500 || v.pre_frames > 100 {
         fail services.Failure { reason: "invalid VAD settings" }
     }
-    let voiced = match decision { .Some(value) => value, .None => speech(clip.pcm, v.threshold) }
+    let voiced = match decision { .Some(value) => value, .None => classify_frame(mut v, clip.pcm) }
     if v.active == 0 {
         v.loud = if voiced { v.loud + 1 } else { 0u64 }
         v.pre.push_bytes(clip.pcm)

@@ -23,7 +23,7 @@ tar xzf "$name.tar.gz" -C "$stage/test"
     test -s LICENSE
     test -s THIRD_PARTY_NOTICES
     test -f bridges/realtime.py
-    test -f ops/install-silero.sh
+    test -f core/audio/silero.blood
     ./bloodstream demo
     ./bloodstream flow-demo | grep -Fx '[booked] Morning appointment booked.'
 )

@@ -1,6 +1,8 @@
 # WebAssembly audio and agents
 
-Run Bloodstream’s [energy detector](../core/audio/vad.blood) and [resampler](../core/audio/resample.blood), or the [scripted agent](src/agent.blood) in a browser or Node. The module has no host imports. Your host supplies PCM audio and handles device access, playback and networking. Keep provider credentials on the server.
+Run Bloodstream’s [energy or Silero detector](../core/audio/vad.blood), [resampler](../core/audio/resample.blood) and [scripted agent](src/agent.blood) in a browser or Node. The module has no host imports. Your host supplies PCM audio and handles device access, playback and networking. Keep provider credentials on the server.
+
+The module embeds [silero.blood](https://github.com/Heman10x-NGU/silero.blood) and the Silero VAD v6.3 weights. No separate model download is needed at runtime. Include [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) when redistributing the module.
 
 ## Build and verify
 
@@ -38,7 +40,9 @@ Keep handles and generations paired within a module instance. The host can yield
 
 ## Browser example
 
-Serve the module as `application/wasm` next to the page. Each stream gets its own detector handle. This example sends three identical loud frames to trigger speech onset.
+Serve the module as `application/wasm` next to the page. Each stream gets its own detector handle. In the playground, enable **Audio settings → Silero for local speech detection** before starting a call. This changes only the browser’s local indicator. The server still handles turn timing.
+
+This example sends three identical loud frames to trigger energy-based speech onset. For neural detection, use `e.vad_silero_new(500, 25)` instead and feed consecutive frames of real speech.
 
 ```js
 const { instance } = await WebAssembly.instantiateStreaming(fetch("./bloodstream.wasm"));
@@ -66,8 +70,9 @@ All audio is mono signed PCM16 little-endian. Pass byte offsets and byte lengths
 | Export | Behavior |
 | --- | --- |
 | `vad_new(threshold, endFrames)` | Returns a BigInt handle or `0n` on failure. RMS threshold accepts 1–32768. Silence duration accepts 1–500 frames. |
+| `vad_silero_new(threshold, endFrames)` | Same lifecycle as `vad_new`. Speech probability threshold accepts 1–1000 in thousandths. Each stream buffers 512-sample windows and holds the latest score between windows. |
 | `vad_push(handle, ptr, bytes)` | Expects one 640-byte frame (20 ms at 16 kHz). Returns 0 quiet, 1 start, 2 speech, 3 end, 4 segment limit with speech continuing, or −1 for an invalid handle or frame length. Only the event code is returned. Buffer pre-roll in the host if needed. |
 | `vad_drop(handle)` | Releases the stream and returns 1 on success or 0 for an invalid handle. |
 | `resample(ptr, bytes, sourceHz, targetHz, outPtr, capacity)` | Converts one independent clip up to 60 seconds at 8–48 kHz. Returns bytes written, −1 for invalid audio or −2 for insufficient capacity. A 20 ms frame at 48 kHz takes 1,920 bytes and produces 640 bytes at 16 kHz. |
 
-The full native executable depends on AWS-LC, which has no archive for either Blood Wasm target. This module excludes the server, provider clients, native audio drivers and Silero.
+The full native executable depends on AWS-LC, which has no archive for either Blood Wasm target. This module excludes the server, provider clients and native audio drivers.

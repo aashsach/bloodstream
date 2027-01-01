@@ -33,27 +33,24 @@ priv fn demo() needs { std.tasks.Tasks, std.sys.Stdio, services.STTService, serv
 }
 
 pub fn main() fails { std.sys.IoError, services.Failure } {
-    provide { std.sys.Host, std.Unsafe, local.Silero.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
+    provide { std.sys.Host, std.Unsafe, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
         let args = std.os.args()
         let mode = if args.is_empty() { "demo" } else { args[0].clone() }
         if args.contains("--simulate") && mode != "local-mock" && mode != "local-transcribe" && mode != "local-realtime" {
             fail services.Failure { reason: "Unsupported simulation mode" }
         }
-        let detector: local.Detector = if args.contains("--silero") {
+        let silero_threshold: u64 = if args.contains("--silero") {
             if mode != "local-mock" && mode != "local-openai" && mode != "local-transcribe" {
                 fail services.Failure { reason: "--silero requires local-mock, local-openai or local-transcribe" }
             }
-            let home = env("HOME", "")
-            let root = env("BLOODSTREAM_SILERO_DIR", "$home/.local/share/bloodstream/silero-0.4.0")
             let threshold = std.num.parse_u64(env("BLOODSTREAM_SILERO_THRESHOLD", "500")) ?? 0
-            try { local.Detector.load(root, threshold)? } catch {
-                services.Failure { reason } => {
-                    std.sys.Stdio.eprintln(reason)
-                    fail services.Failure { reason }
-                },
+            if threshold == 0 || threshold > 1000 {
+                let reason = "BLOODSTREAM_SILERO_THRESHOLD must be 1–1000"
+                std.sys.Stdio.eprintln(reason)
+                fail services.Failure { reason }
             }
-        } else { .Energy }
-        defer { if detector is .Silero(_) { local.Silero.close() } }
+            threshold
+        } else { 0 }
         let port = std.num.parse_u16(env("BLOODSTREAM_PORT", "8765")) ?? 8765
         let token = env("BLOODSTREAM_TOKEN", "")
         let persistent = args.contains("--serve")
@@ -114,7 +111,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
             let audio_mode: realtime.AudioMode = if args.contains("--half-duplex") { .HalfDuplex }
                 else if args.contains("--headphones") { .Headphones } else { .Voice }
             provide { local.Hardware, local.AudioQueue } {
-                realtime.run(realtime.Options { detector, mode: audio_mode, transcribe: mode == "local-transcribe", simulate: args.contains("--simulate") })?
+                realtime.run(realtime.Options { silero_threshold, mode: audio_mode, transcribe: mode == "local-transcribe", simulate: args.contains("--simulate") })?
             }
         } else if stream {
             let scripted = mode == "stream-mock" || mode == "local-mock"
@@ -132,6 +129,7 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                 fail services.Failure { reason: "invalid VAD settings" }
             }
             let vad = audio.Vad.new(threshold, silence)
+            if silero_threshold > 0 { let _ = vad.enable_silero(silero_threshold) }
             provide { openai.Transport.Live, std.tasks.PoolTasks } {
                 if mode.starts_with("local-") {
                     let session = streaming.open(options, 1)?
@@ -142,13 +140,13 @@ pub fn main() fails { std.sys.IoError, services.Failure } {
                     if mode == "local-mock" && args.contains("--simulate") {
                         let input = local.simulated_input(silence)?
                         provide { local.Simulated(input) } {
-                            streaming.microphone(mut session, mut vad, limit, detector)?
+                            streaming.microphone(mut session, mut vad, limit)?
                             std.sys.Stdio.write_out("completed=${session.completed}\n")?
                         }
                         return
                     }
                     provide { local.Hardware, local.AudioQueue } {
-                        try { streaming.microphone(mut session, mut vad, limit, detector)? } catch {
+                        try { streaming.microphone(mut session, mut vad, limit)? } catch {
                             services.Failure { reason } => {
                                 std.sys.Stdio.eprintln(reason)
                                 fail services.Failure { reason }

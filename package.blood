@@ -5,7 +5,6 @@ Package {
     src: "app"
     ffi: Ffi {
         symbols: [
-            "dlopen", "dlsym", "dlclose", "@indirect",
             "calloc", "free", "memcpy", "memset", "__atomic_load_8", "__atomic_store_8",
             "bloodstream_mic", "bloodstream_speaker", "bloodstream_drain",
             "bloodstream_voice_input", "bloodstream_voice_output",
@@ -15,7 +14,6 @@ Package {
             "AudioUnitSetProperty", "AudioUnitInitialize", "AudioUnitUninitialize", "AudioUnitRender",
             "AudioOutputUnitStart", "AudioOutputUnitStop"
         ]
-        common: Link { libs: ["dl"] }
         linux: Link { libs: ["atomic"] }
         macos: Link { frameworks: ["AudioToolbox"] }
     }

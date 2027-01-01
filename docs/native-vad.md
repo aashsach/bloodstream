@@ -1,26 +1,12 @@
 # Native Silero voice activity detection
 
-Use `--silero` to detect speech locally in `local-mock`, `local-openai` or `local-transcribe`. The executable loads the model on demand and processes audio on the local controller thread. The normal build and the default RMS detector work without installing anything extra.
+Use `--silero` with `local-mock`, `local-openai` or `local-transcribe`. Bloodstream defaults to RMS energy detection. The [shared detector](../core/audio/silero.blood) runs [silero.blood](https://github.com/Heman10x-NGU/silero.blood) with embedded Silero VAD v6.3 weights. The native executable and Wasm module need no separate model installation or ONNX runtime.
 
-## Install
-
-Run from the repository root or an unpacked release. The installer requires `sh`, `curl`, `shasum` and `unzip`. Neither installation nor native inference requires Python.
+On macOS, try a local microphone turn with simulated replies.
 
 ```sh
-sh ops/install-silero.sh
 ./bloodstream local-mock --silero
 ```
-
-The first command downloads a platform-specific [Silero VAD Lite 0.4.0 archive](https://pypi.org/project/silero-vad-lite/0.4.0/), checks its pinned SHA-256 digest and extracts only the native libraries, ONNX model and license notices. It installs under `$HOME/.local/share/bloodstream/silero-0.4.0` and refuses to overwrite an existing directory. Keep the hidden `.dylibs` directory on macOS. Use a private directory you trust because the program loads native code from it.
-
-The installer supports Apple Silicon, Intel macOS and glibc Linux x86-64. On Linux use the headless check below. Hardware microphone and speaker capture use macOS AudioQueue. There is no pinned Linux ARM64 archive for this version. To choose another install location, use an absolute path.
-
-```sh
-export BLOODSTREAM_SILERO_DIR="$HOME/.local/share/my-voice-app/silero"
-sh ops/install-silero.sh "$BLOODSTREAM_SILERO_DIR"
-```
-
-If you request Silero and loading fails, the program exits before recording. Check that the model and libraries are from the same archive and match your machine.
 
 ## Control turn detection
 
@@ -42,18 +28,12 @@ The following modes send detected speech to configured providers and can incur c
 
 ## Check without devices
 
-The fixture synthesizes a vowel with changing pitch, appends silence, verifies real model inference twice across a reset and writes one raw utterance. Run after installation with a built binary.
+The fixture synthesizes a vowel with changing pitch, appends silence, verifies real model inference twice across a reset and writes one raw utterance. Run from the repository root after building the executable.
 
 ```sh
-root="${BLOODSTREAM_SILERO_DIR:-$HOME/.local/share/bloodstream/silero-0.4.0}"
 work=$(mktemp -d)
-BLOOD_NO_VERDICT_CACHE=1 BLOODSTREAM_TEST_SILERO_DIR="$root" \
-  BLOODSTREAM_TEST_SILERO_PCM="$work/vowel.pcm" blood test -k 'Silero vowel'
+BLOOD_NO_VERDICT_CACHE=1 BLOODSTREAM_TEST_SILERO_PCM="$work/vowel.pcm" blood test -k 'Silero vowel'
 ./bloodstream local-mock --simulate --silero < "$work/vowel.pcm"
 ```
 
 Expect `completed=1` on stdout. Headless mode accepts up to 60 seconds of 16 kHz mono signed little-endian PCM16 in complete 640-byte blocks. It appends silence to finish the last turn and uses simulated playback. Timing here reflects a simulated device clock. Omit `--silero` to test the RMS detector with the same input.
-
-## Release packaging
-
-Run `sh ops/package.sh macos-arm64` after building the release executable from a committed revision. Use `linux-x86_64` or `linux-arm64` for the matching Linux build. The release includes the installer, sources and synthetic test. Model binaries stay outside Git and the release archive. Install the matching model on each supported host after extraction. When deploying offline, transfer the complete verified install directory with its notices from a machine of the same platform and set `BLOODSTREAM_SILERO_DIR` on the target.

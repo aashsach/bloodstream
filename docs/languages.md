@@ -14,9 +14,9 @@ Outside these directories, the repository has **55 source files and scripts in o
 | Realtime WebSocket | [Socket driver](../app/realtime/socket.blood) and [session driver](../app/realtime/driver.blood) | Blood’s network, HTTP and TLS I/O packages, with `tls.awslc` |
 | Microphone, speakers and echo cancellation | [Controller](../app/transports/local/device.blood), [callbacks](../app/transports/local/callbacks.blood) and [bindings](../app/transports/local/toolbox.blood) | macOS AudioToolbox, including AudioQueue and VoiceProcessingIO |
 | PCM ring buffers | [Audio queues](../app/transports/local/pcm.blood) and [concurrency tests](../app/transports/local/pcm_tests.blood) | System memory and atomic operations. Linux links `libatomic`. |
-| Optional speech detection | [Model adapter](../app/transports/local/silero_model.blood) and [inference tests](../app/transports/local/silero_tests.blood) | System dynamic loader, [Silero VAD Lite and its ONNX model](native-vad.md). The default energy detector runs entirely in Blood. |
+| Optional speech detection | [Model adapter](../core/audio/silero.blood) and [inference tests](../app/transports/local/silero_tests.blood) | The native and Wasm targets share the default energy detector and [embedded Silero inference](native-vad.md) in Blood. |
 
-The [manifest](../package.blood) declares the native interfaces. Blood’s `tls.awslc` package compiles its own C adapter and statically links pinned AWS-LC libraries, so native builds still require a C toolchain. See [third-party notices](../THIRD_PARTY_NOTICES). The [WebAssembly module](../wasm/) uses Blood for resampling, energy detection, the agent runtime and scripted booking flow. Its host handles audio devices and networking.
+The [manifest](../package.blood) declares the native interfaces. Blood’s `tls.awslc` package compiles its own C adapter and statically links pinned AWS-LC libraries, so native builds still require a C toolchain. See [third-party notices](../THIRD_PARTY_NOTICES). The [WebAssembly module](../wasm/) uses Blood for resampling, energy and Silero detection, the agent runtime and scripted booking flow. Its host handles audio devices and networking.
 
 ## Optional clients and services
 
@@ -47,7 +47,7 @@ See the [bridge dependencies](../bridges/pyproject.toml), [DSP requirements](../
 
 ## Build and repository tooling
 
-- Three shell scripts [install Blood](../ops/compiler.sh), [install Silero](../ops/install-silero.sh) and [package releases](../ops/package.sh). The first two download archives with the `curl` command.
+- Shell scripts [install Blood](../ops/compiler.sh) using `curl` and [package releases](../ops/package.sh).
 - The [WebAssembly build script](../wasm/build.sh) locates the linker and invokes Blood.
 - The [Dockerfile](../Dockerfile) builds the Linux image. [GitHub Actions](../.github/workflows/build.yml) runs shell commands for builds, tests, packaging and releases.
 - Five shell hooks in `.beads/hooks/` support issue tracking at checkout, merge and commit or push time.

@@ -34,7 +34,7 @@ assistant: Hello from Bloodstream
 
 Those 3,840 bytes are **80 ms of silence**. The mock synthesizer returns a known audio buffer, so you can check the entire path down to the last sample.
 
-For browser or Node audio processing, run `sh wasm/build.sh` to build [the standalone WebAssembly module](wasm/). It resamples PCM, detects speech and runs a scripted booking agent locally. The WebRTC call and live provider connections have separate transports.
+For browser or Node audio processing, run `sh wasm/build.sh` to build [the standalone WebAssembly module](wasm/). It resamples PCM, detects speech with RMS or Silero and runs a scripted booking agent locally. The WebRTC call and live provider connections have separate transports.
 
 ### Conversation flows
 
@@ -122,7 +122,7 @@ For a live conversation, set `OPENAI_API_KEY` in a private `.env` file using the
 | Mix speech providers | [Select Deepgram or OpenAI recognition and Cartesia, ElevenLabs or OpenAI synthesis](docs/providers.md). OpenAI handles chat. |
 | Host several calls | [`./bloodstream stream-mock --serve --vad`](docs/websocket.md#concurrent-sessions) or use `stream-openai` with the selected providers |
 | Connect a browser, room or phone | [WebRTC, LiveKit, Twilio and SIP/RTP bridges](docs/transports.md) |
-| Native voice detection | [Install Silero](docs/native-vad.md) and use `./bloodstream local-mock --silero` on macOS |
+| Native voice detection | Use [built-in Silero](docs/native-vad.md) with `./bloodstream local-mock --silero` on macOS |
 | Filter room audio | [Silero microphone client with echo cancellation and noise suppression](docs/dsp.md) |
 
 The native server runs without Python. The bridges, Silero client and [OpenTelemetry exporter](docs/telemetry.md) are optional Python tools. See [deployment](docs/deploy.md) for containers, access controls and release builds.

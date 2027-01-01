@@ -12,7 +12,7 @@ Run this from the repo root with Blood, a C toolchain and uv installed. The laun
 uv run --project bridges --locked --extra webrtc python -m bridges playground
 ```
 
-To enable the Wasm features, run `sh wasm/build.sh` first or extract the [Wasm artifact](../wasm/) into `wasm/`. Refresh the page after a rebuild. The **Local speech** indicator uses a separate microphone branch. An AudioWorklet resamples 20 ms frames to 16 kHz and uses the Blood energy detector. The indicator does not control the server's turn detection. Without the module, WebRTC calls still work.
+To enable the Wasm features, run `sh wasm/build.sh` first or extract the [Wasm artifact](../wasm/) into `wasm/`. Refresh the page after a rebuild. The **Local speech** indicator uses a separate microphone branch. An AudioWorklet resamples 20 ms frames to 16 kHz and uses the Blood energy detector by default. Select **Silero for local speech detection** before starting a call to use the embedded neural model. The indicator does not control the server's turn detection. Without the module, WebRTC calls still work.
 
 In mock mode, expand **Try a booking flow** to run the scripted agent in a separate Wasm instance. Enter `morning`, then `actually afternoon`, then `yes`. The demo accepts typed turns without a microphone or a WebRTC connection. **Start over** releases the previous session.
 
